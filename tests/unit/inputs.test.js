@@ -25,8 +25,15 @@ function inputPage(html, matches) {
       width: 20, height: 10, top: element.hidden ? 900 : 10, bottom: 20, left: 10, right: 30,
     });
   }
+  // Stand in for the browser's native getters when named controls shadow
+  // the public properties on a particular form.
+  class HTMLFormElement {
+    get method() { return this.getAttribute('method') || 'get'; }
+    get target() { return this.getAttribute('target') || ''; }
+    get elements() { return [...document.querySelectorAll('input,textarea')].filter(node => node.form === this); }
+  }
   const context = createContext({
-    crypto: webcrypto, document, HTMLInputElement, HTMLTextAreaElement,
+    crypto: webcrypto, document, HTMLInputElement, HTMLTextAreaElement, HTMLFormElement,
     window: { innerWidth: 800, innerHeight: 600, getComputedStyle: () => ({}) },
   });
   const frame = {};
@@ -86,10 +93,16 @@ test('keeps opaque identities across renames and input-driven focused replacemen
   const first = await id('City');
   expect(first).toMatch(/^[\w-]{43}$/);
   expect(await id('Town')).toBe(first);
-  document.getElementById('old').dispatchEvent(new document.defaultView.Event('input'));
+  const old = document.getElementById('old');
+  old.dispatchEvent(new document.defaultView.Event('input'));
+  expect(await id('Town')).toBe(first);
+  old.dispatchEvent(new document.defaultView.Event('input'));
+  old.remove();
   document.activeElement = document.getElementById('new');
   matches['textbox:Town'] = ['new'];
   expect(await id('Town')).toBe(first);
+  document.body.appendChild(old);
+  expect(await id('City')).not.toBe(first);
   matches['textbox:Town'] = ['unrelated'];
   expect(await id('Town')).not.toBe(first);
 });
@@ -190,4 +203,30 @@ test('recognizes raw form hints when the browser does not reflect autocomplete t
   }
   const [fieldInfo] = await inputsForRefs(page, new Map([['e1', field('Search')]]), Infinity);
   expect(fieldInfo.form.sensitiveSignals).toMatchObject({ payment: true, oneTimeCode: true });
+});
+
+test('a newly focused duplicate cannot inherit a still-attached field’s identity', async () => {
+  const matches = { 'textbox:City': ['city'], 'textbox:State': ['state'] };
+  const { page, document } = inputPage('<input id="city"><input id="state"><input id="other">', matches);
+  const refs = new Map([['e1', field('City')], ['e2', field('State')]]);
+  const first = await inputsForRefs(page, refs, Infinity);
+  document.activeElement = document.getElementById('state');
+  document.activeElement.dispatchEvent(new document.defaultView.Event('input'));
+  document.activeElement = document.getElementById('other');
+  matches['textbox:City'].push('other');
+  refs.set('e3', field('City', 1));
+  const result = await inputsForRefs(page, refs, Infinity);
+  expect(new Set(result.map(input => input.targetId)).size).toBe(3);
+  expect(result.slice(0, 2)).toEqual(first);
+});
+
+test.each(['method', 'target', 'elements'])('a control named %s cannot hide an external input', async (name) => {
+  const { page, document } = inputPage(`
+    <form id="account" method="post" target="_blank">
+      <input name="${name}"><input type="password">
+    </form>
+    <input id="outside" form="account">`, { 'textbox:Outside': ['outside'] });
+  document.getElementById('account')[name] = document.querySelector('[name]');
+  const [input] = await inputsForRefs(page, new Map([['e1', field('Outside')]]), Infinity);
+  expect(input?.form).toMatchObject({ method: 'post', target: 'other', sensitiveSignals: { credentials: true } });
 });
