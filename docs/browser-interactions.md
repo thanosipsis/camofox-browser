@@ -29,6 +29,8 @@ Screenshot annotations are best effort. Match boxes by `refId`, since unavailabl
 
 Copy `structure.tables[].tableId` from the first page of a full snapshot. If the HTML ID is absent, `.`, `..` or malformed Unicode, the server assigns a positional ID such as `table-1`. Positions start at 1 in document order and include omitted tables. Call `camofox_table_rows` or GET `/tabs/:tabId/tables/:tableId/rows?userId=demo&offset=0&limit=25`. URL-encode the table ID as one path segment.
 
+The server scans the first 10 tables in the main document. A preview shows up to 50 body rows. Row paging reads direct `tbody` rows and expands spans. Both views keep at most 20 columns, 20 header labels and 300 UTF-16 code units per cell or label. Paging cannot recover truncated columns or values. Nested table text and form control values are excluded from cell text.
+
 The zero-based `offset` defaults to 0. The positive `limit` defaults to 200 and larger requests return at most 200 rows. Both arguments must be safe integers. In HTTP queries, provide each argument at most once using decimal digits only. Use `pagination.nextOffset` for the next page and stop when it is `null`. Every request reads the live page. Inserting or removing a table can change which table a positional ID identifies. If the page changes, refresh the snapshot and recheck the table before continuing.
 
 Structured previews and row queries omit tables with detected sensitive controls or conflicting table IDs. This filtering does not cover accessibility text or screenshots. An unavailable table or ambiguous ID returns HTTP 404.
