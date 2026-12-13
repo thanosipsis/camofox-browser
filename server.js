@@ -3767,19 +3767,8 @@ async function getSnapshotView(tabState, options) {
   if (options.offset > 0) {
     const cached = cachedSnapshotView(tabState.lastSnapshotView, options, current);
     if (cached) return { view: cached, offset: options.offset };
-    if (current.hasCurrentSnapshot) {
-      return {
-        view: {
-          ...current,
-          id: null,
-          text: tabState.lastSnapshot,
-          structure: tabState.lastStructure,
-          captureStatus: 'available',
-          snapshotKind: 'full',
-        },
-        offset: options.offset,
-      };
-    }
+    // A guard failure can populate lastSnapshot without a corresponding view.
+    // Recapture instead of pairing that text with the current page and refs.
   }
 
   const googleSerp = isGoogleSerp(current.url);
@@ -3816,7 +3805,7 @@ async function snapshotResponse(tabState, options, query) {
   if (!options.legacy && query.annotateScreenshot === 'true') {
     response.screenshotAnnotations = await getRefAnnotations(page, view.refs);
   }
-  if (view.id && (tabState.page !== view.page || getPageRevision(page) !== view.revision ||
+  if (view.id && (page.isClosed() || tabState.page !== view.page || getPageRevision(page) !== view.revision ||
     page.url() !== view.url || tabState.refs !== view.refs)) throw staleSnapshot();
   return response;
 }

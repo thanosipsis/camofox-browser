@@ -128,6 +128,10 @@ describe('snapshot views', () => {
     const first = snapshotViewResponse(view, 0);
     expect(first.snapshot).toContain(`offset=${first.nextOffset}`);
     expect(cachedSnapshotView(view, { offset: first.nextOffset }, current(capture))).toBe(view);
+    const refreshed = { ...current(capture), revision: capture.revision + 1, refs: new Map() };
+    expect(cachedSnapshotView(view, { offset: first.nextOffset }, refreshed)).toBeNull();
+    expect(() => cachedSnapshotView(view, { offset: first.nextOffset, snapshotId: view.id }, refreshed))
+      .toThrow(/stale/);
     const invalidated = { ...current(capture), hasCurrentSnapshot: false };
     expect(cachedSnapshotView(view, { offset: first.nextOffset }, invalidated)).toBeNull();
     expect(() => cachedSnapshotView(view, { offset: first.nextOffset, snapshotId: view.id }, invalidated))
