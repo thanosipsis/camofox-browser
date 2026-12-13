@@ -11,7 +11,7 @@ A default snapshot still returns the accessibility tree. MCP now requests text b
 | `mode=compact` | Keep controls and essential context. |
 | `scopeRef=e3` | Inspect one subtree using a ref from the preceding capture. |
 | `maxChars=4000` | Page through contiguous text. Accepted range is 1–80000. |
-| `offset=4000&snapshotId=…` | Use the prior response's nextOffset and snapshotId together to continue the frozen text. |
+| `offset=4000&snapshotId=…` | Use the prior response's nextOffset and snapshotId together to continue the frozen text. Keep any form and table `structure` from page one. Versioned continuations omit it. |
 | `mode=changed` without a cursor | Get fresh full text and refs without collecting form or table metadata. Use the returned `snapshotId` for pagination. |
 | `mode=changed&snapshotId=…` | Compare with the last capture. Check snapshotKind for full, delta or unchanged. |
 

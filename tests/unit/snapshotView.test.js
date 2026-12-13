@@ -195,3 +195,44 @@ describe('snapshot identity across views', () => {
     expect(() => createSnapshotView(capture, { ...legacy, mode: 'changed' }, view)).toThrow(/stale/);
   });
 });
+
+describe('pagination metadata', () => {
+  test.each([false, true])('send structure once on a versioned walk (legacy=%s)', (legacy) => {
+    const capture = makeCapture({ snapshot: '🦊東京 Zürich 🍋'.repeat(3200) });
+    const view = createSnapshotView(capture, { legacy, maxChars: 80 });
+    const first = snapshotViewResponse(view, 0);
+    expect(first.structure).toBe(capture.structure);
+    let text = first.snapshot;
+    let offset = first.nextOffset;
+    let pages = 1;
+    while (offset !== null) {
+      const cursor = { offset, snapshotId: first.snapshotId, legacy };
+      const cached = cachedSnapshotView(view, cursor, current(capture));
+      const next = snapshotViewResponse(cached, offset, cursor.snapshotId);
+      expect(next.structure).toBeUndefined();
+      expect(next.snapshotId).toBe(first.snapshotId);
+      expect(next.totalChars).toBe(capture.snapshot.length);
+      expect(next.refsCount).toBe(capture.refs.size);
+      expect(next.snapshot.isWellFormed()).toBe(true);
+      expect(next.snapshot.length).toBeGreaterThan(0);
+      text += next.snapshot;
+      expect(next.nextOffset).toBe(text.length < capture.snapshot.length ? text.length : null);
+      offset = next.nextOffset;
+      pages++;
+    }
+    expect(text).toBe(capture.snapshot);
+    expect(pages).toBeGreaterThan(500);
+    expect(view.structure).toBe(capture.structure);
+  });
+
+  test('switching to offset-only continuation still returns the original structure', () => {
+    const capture = makeCapture({ snapshot: 'X'.repeat(95000) });
+    const view = createSnapshotView(capture, {});
+    const { nextOffset: offset, snapshotId } = snapshotViewResponse(view, 0);
+    const versioned = cachedSnapshotView(view, { offset, snapshotId }, current(capture));
+    const page = snapshotViewResponse(versioned, offset, snapshotId);
+    expect(page.structure).toBeUndefined();
+    const plain = cachedSnapshotView(view, { offset }, current(capture));
+    expect(snapshotViewResponse(plain, offset)).toEqual({ ...page, structure: capture.structure });
+  });
+});

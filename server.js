@@ -3749,7 +3749,7 @@ async function getSnapshotView(tabState, options) {
 
 async function snapshotResponse(tabState, options, query) {
   const { view, offset } = await getSnapshotView(tabState, options);
-  const response = snapshotViewResponse(view, offset);
+  const response = snapshotViewResponse(view, offset, options.snapshotId);
   const { page } = tabState;
   if (query.includeScreenshot === 'true') {
     const pngBuffer = await page.screenshot({ type: 'png' });
@@ -3825,7 +3825,7 @@ function handleSnapshotError(err, req, res) {
  *         schema:
  *           type: string
  *           format: uuid
- *         description: Required with offset for non-default views. On the first page of changed mode, use this as the baseline.
+ *         description: Required with offset for non-default views. Continuations with snapshotId omit structure. On the first page of changed mode, use this as the baseline.
  *       - name: includeScreenshot
  *         in: query
  *         schema:
@@ -3861,7 +3861,7 @@ function handleSnapshotError(err, req, res) {
  *                   enum: [available, unavailable]
  *                 structure:
  *                   type: object
- *                   description: Optional bounded read-only DOM summary of forms and tables. The snapshot field remains unchanged.
+ *                   description: Optional bounded read-only summary of forms and tables. Keep it from the first page. Continuations with snapshotId omit it.
  *                 refsCount:
  *                   type: integer
  *                 truncated:
@@ -7868,7 +7868,7 @@ app.post('/navigate', async (req, res) => {
  *         schema:
  *           type: string
  *           format: uuid
- *         description: Required with offset for non-default views. On the first page of changed mode, use this as the baseline.
+ *         description: Required with offset for non-default views. Continuations with snapshotId omit structure. On the first page of changed mode, use this as the baseline.
  *       - name: includeScreenshot
  *         in: query
  *         schema:

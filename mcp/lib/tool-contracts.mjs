@@ -85,8 +85,8 @@ export const TOOL_DEFS = [
     name: 'camofox_snapshot',
     description:
       'Get accessibility snapshot of a Camoufox page with element refs (e1, e2, etc.) for interaction. Request a screenshot only when visual context is needed. ' +
-      'Large pages are truncated with pagination links preserved at the bottom. ' +
-      'If the response includes hasMore=true and nextOffset, pass that offset and snapshotId to continue the same view.',
+      'Default pagination keeps navigation links at the bottom. Use maxChars for contiguous pages. ' +
+      'If the response includes hasMore=true and nextOffset, pass that offset and snapshotId to continue the same view. Keep any form and table structure from the first page.',
     inputSchema: {
       type: 'object',
       properties: {
