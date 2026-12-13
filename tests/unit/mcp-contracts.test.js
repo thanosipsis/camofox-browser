@@ -103,7 +103,9 @@ describe('TOOL_DEFS', () => {
     expect(schema.properties.expected_form_method.enum).toEqual(['none', 'get', 'post', 'dialog']);
     expect(schema.properties.expected_form_id.type).toBe('string');
     expect(schema.properties.expected_snapshot_id).toMatchObject({ type: 'string', format: 'uuid' });
+    expect(schema.properties.includeSnapshot).toMatchObject({ type: 'boolean' });
     const guard = {
+      includeSnapshot: true,
       ref: 'e2', expected_form_method: 'post', expected_form_id: 'report',
       expected_snapshot_id: '00000000-0000-4000-8000-000000000001',
     };

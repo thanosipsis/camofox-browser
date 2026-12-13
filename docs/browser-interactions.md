@@ -51,6 +51,12 @@ The form guard requires a unique, unchanged role and accessible name even when u
 
 Pointer clicks are the default. Operators can enable experimental keyboard activation for reversible controls by setting `CAMOFOX_KEYBOARD_ORIGINS` to comma-separated exact HTTP(S) origins, including non-default ports. Leave this unset for general browsing. The client must request `activation: "keyboard"`, supply both guards and a button ref, and specify a CSS selector in `expectedVisible` that becomes visible only on success. Only unique, visible native buttons of type button outside forms in the main document qualify. An ineligible control returns HTTP 422. A missing effect after Enter returns HTTP 409 with `click_outcome_unknown`. There is no automatic pointer fallback. Never enable this path for consequential actions.
 
+## Observing a click
+
+Set `includeSnapshot: true` on `POST /tabs/:id/click` or `camofox_click` to request the first text snapshot after an ordinary ref or selector click. The default is false. The server waits for page readiness and captures text and refs together while it still holds the tab lock. The returned `postActionSnapshot` has the same fields as a normal snapshot. Its `snapshotId` can guard the next ref click or fetch more pages.
+
+Check the expected result before acting again. Later page changes can still occur. The snapshot can be absent for a popup, closed tab, coordinate click, Google results page or interrupted observation. In that case inspect `activeTabId` if present, otherwise the original tab. Never repeat a click solely because the view is missing.
+
 ## Pointer timing
 
 Bundled Camoufox `152.0.4-beta.30` can add a noticeable delay to the first native click as the pointer travels to its target. To disable simulated pointer movement, set `CAMOFOX_HUMANIZE=0` or `CAMOFOX_HUMANIZE=false` in the server environment and restart the entire server process. The setting applies to every session. Requests cannot override it. Unset the variable and restart to restore the default. All other values keep simulation enabled.

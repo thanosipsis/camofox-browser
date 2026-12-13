@@ -4289,6 +4289,10 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *               ref:
  *                 type: string
  *                 description: Element ref ID (e.g. "e3").
+ *               includeSnapshot:
+ *                 type: boolean
+ *                 default: false
+ *                 description: Request a fresh text snapshot with an ordinary same-tab ref or selector click.
  *               selector:
  *                 type: string
  *                 description: CSS selector fallback.
@@ -4357,6 +4361,9 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *                   description: True if the click completed but the post-click observation did not.
  *                 refsAvailable:
  *                   type: boolean
+ *                 postActionSnapshot:
+ *                   type: object
+ *                   description: First page of a text snapshot when available. Verify the expected effect before another action.
  *       400:
  *         description: Bad request.
  *         content:
@@ -4389,6 +4396,8 @@ app.post('/tabs/:tabId/click', async (req, res) => {
   try {
     const { userId, ref, selector, coordinates, expected_role: expectedRoleInput, expected_accessible_name: expectedAccessibleNameInput } = req.body;
     const { expected_form_method: formMethod, expected_form_id: formId } = req.body;
+    const { includeSnapshot = false } = req.body;
+    if (typeof includeSnapshot !== 'boolean') return res.status(400).json({ error: 'includeSnapshot must be a boolean' });
     const validationError = activationError(req.body) || clickFormError(req.body) || clickSnapshotError(req.body);
     if (validationError) return res.status(400).json({ error: validationError });
     const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
@@ -4520,6 +4529,15 @@ app.post('/tabs/:tabId/click', async (req, res) => {
 
       await waitForClickReadiness(tabState.page, remainingBudget());
       click.finish();
+      if (includeSnapshot && !click.details().activeTabId && !tabState.page.isClosed()) {
+        // Capture once under the same tab lock. The view owns the refs for the next action.
+        const postActionSnapshot = await snapshotResponse(tabState, snapshotOptions({}), {});
+        tabState.visitedUrls.add(tabState.page.url());
+        return {
+          ok: true, ...click.details(), refsAvailable: tabState.refs.size > 0,
+          ...(postActionSnapshot.snapshotId ? { postActionSnapshot } : { observationIncomplete: true }),
+        };
+      }
       // buildRefs after click -- use remaining budget (min 2s) so we don't blow the handler timeout.
       // If it times out, return without refs (caller's next /snapshot will rebuild them).
       const postClickBudget = Math.max(2000, remainingBudget());

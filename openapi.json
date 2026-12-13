@@ -1435,6 +1435,11 @@
                     "type": "string",
                     "description": "Element ref ID (e.g. \"e3\")."
                   },
+                  "includeSnapshot": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Request a fresh text snapshot with an ordinary same-tab ref or selector click."
+                  },
                   "selector": {
                     "type": "string",
                     "description": "CSS selector fallback."
@@ -1535,6 +1540,10 @@
                     },
                     "refsAvailable": {
                       "type": "boolean"
+                    },
+                    "postActionSnapshot": {
+                      "type": "object",
+                      "description": "First page of a text snapshot when available. Verify the expected effect before another action."
                     }
                   }
                 }

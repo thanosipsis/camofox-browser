@@ -132,6 +132,10 @@ export const TOOL_DEFS = [
           required: ['x', 'y'],
           description: 'Exact viewport pixel coordinates (alternative to ref/selector)',
         },
+        includeSnapshot: {
+          type: 'boolean',
+          description: 'Request a fresh same-tab text view as postActionSnapshot. If missing, inspect the active tab before deciding whether to retry.',
+        },
         activation: {
           type: 'string', enum: ['pointer', 'keyboard'],
           description: 'Default pointer. Use keyboard only for a known reversible, non-form native button on an enabled origin. Pass ref, expected_role, expected_accessible_name and expectedVisible.',

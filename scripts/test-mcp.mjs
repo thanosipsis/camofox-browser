@@ -138,6 +138,8 @@ async function main() {
     check(`"${t.name}" has inputSchema.object`, t.inputSchema?.type === "object" && t.inputSchema.properties !== undefined);
   }
 
+  const click = tools.find((t) => t.name === "camofox_click");
+  check("click accepts includeSnapshot", click.inputSchema.properties.includeSnapshot?.type === "boolean");
   const nav = tools.find((t) => t.name === "camofox_navigate");
   const macros = nav.inputSchema.properties.macro.enum;
   check("navigate exposes google + reddit macros", macros.includes("@google_search") && macros.includes("@reddit_search"), `got ${macros.length} macros`);
