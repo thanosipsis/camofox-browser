@@ -72,7 +72,7 @@ export const TOOL_DEFS = [
     name: 'camofox_create_tab',
     description:
       'Create a Camoufox browser tab and return its tabId for subsequent operations. ' +
-      'Active tabs and tab opens already in progress both count toward capacity.',
+      'Open tabs and pending opens count toward capacity. At the limit, opening can recycle one idle tab in the same group. On 429, close a tab or wait for pending requests to finish.',
     inputSchema: {
       type: 'object',
       properties: {

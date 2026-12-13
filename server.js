@@ -68,6 +68,7 @@ import { MAX_PAGE_WAIT_TIMEOUT_MS, SELECTOR_WAIT_STATES, navigatePage, waitForPa
 import { clickFailure, createClickObserver, dispatchLocatorClick, recordClickPopup } from './lib/click-outcome.js';
 import { normalizeBrowserKey } from './lib/browser-key.js';
 import { createPageWithSessionRecovery } from './lib/new-page-recovery.js';
+import { claimIdleTab, isEvaluating, trackTabRequest } from './lib/tab-recycling.js';
 import { resolveUploadPaths } from './lib/upload-paths.js';
 import { runTrustedDrag, trustedDragTimeoutMs, validateTrustedDragRequest } from './lib/trusted-drag.js';
 import { parseWheelParams, resolveViewportCenter } from './lib/interaction-params.js';
@@ -1906,35 +1907,23 @@ async function destroyTimedOutTab(session, tabId, reason, userId) {
 }
 
 async function recycleOldestTab(session, reqId, userId, sessionKey) {
-  let oldestTab = null;
-  let oldestGroup = null;
-  let oldestGroupKey = null;
-  let oldestTabId = null;
-  const group = session.tabGroups.get(sessionKey);
-  if (!group) return null;
-  for (const [tid, ts] of group) {
-    if (ts.recycling) continue;
-    if (!oldestTab || ts.toolCalls < oldestTab.toolCalls) {
-      oldestTab = ts;
-      oldestGroup = group;
-      oldestGroupKey = sessionKey;
-      oldestTabId = tid;
-    }
-  }
-  if (!oldestTab) return null;
-
-  oldestTab.recycling = true;
-  await clearTabDownloads(oldestTab);
-  await safePageClose(oldestTab.page);
-  oldestGroup.delete(oldestTabId);
-  dropEmptyTabGroup(session, oldestGroupKey, oldestGroup);
-  const lock = tabLocks.get(oldestTabId);
-  if (lock) { lock.drain(); tabLocks.delete(oldestTabId); }
+  const claimed = claimIdleTab(session, sessionKey, tabLocks);
+  if (!claimed) return null;
+  const { tabId, tabState, lease } = claimed;
+  const lock = tabLocks.get(tabId);
+  if (lock) { lock.drain(); tabLocks.delete(tabId); }
   refreshTabLockQueueDepth();
+  try {
+    await clearTabDownloads(tabState);
+    await safePageClose(tabState.page);
+  } finally {
+    releasePageLease(session, lease);
+    refreshActiveTabsGauge();
+  }
   tabsRecycledTotal.inc();
-  pluginEvents.emit('tab:recycled', { userId: userId || null, tabId: oldestTabId });
-  log('info', 'tab recycled (limit reached)', { reqId, recycledTabId: oldestTabId, recycledFromGroup: oldestGroupKey });
-  return { recycledTabId: oldestTabId, recycledFromGroup: oldestGroupKey };
+  pluginEvents.emit('tab:recycled', { userId: userId || null, tabId });
+  log('info', 'tab recycled (limit reached)', { reqId, recycledTabId: tabId, recycledFromGroup: sessionKey });
+  return { recycledTabId: tabId, recycledFromGroup: sessionKey };
 }
 
 function tabPageReservation(reqId, userId, sessionKey) {
@@ -1970,6 +1959,19 @@ function findTab(session, tabId) {
   }
   return null;
 }
+
+// Include lock-free reads, waits and requests still in the user queue.
+// Evaluate parses its larger body inside the route and registers there.
+app.use(['/tabs/:tabId', '/navigate', '/act', '/snapshot'], (req, res, next) => {
+  const params = req.method === 'POST' ? req.body : req.query;
+  const userId = params?.userId ?? req.body?.userId;
+  if (typeof userId === 'string' || typeof userId === 'number') {
+    const session = sessions.get(normalizeUserId(userId));
+    const found = session && findTab(session, req.params.tabId ?? params?.targetId);
+    if (found) trackTabRequest(found.tabState, res);
+  }
+  next();
+});
 
 // Return 404 or 410 depending on whether the browser restarted recently.
 // 410 Gone tells clients the tab existed but the browser crashed — create a new one.
@@ -2035,7 +2037,7 @@ function deregisterClosedTab(tabState, page) {
   }
 }
 
-function createTabState(page) {
+function createTabState(page, response) {
   const healthTracker = createTabHealthTracker(page);
   const tabState = {
     page,
@@ -2067,6 +2069,7 @@ function createTabState(page) {
     if (tabState.page === page) void clearTabDownloads(tabState);
     deregisterClosedTab(tabState, page);
   });
+  trackTabRequest(tabState, response);
   attachNavigationResponseTracker(tabState);
   return tabState;
 }
@@ -2320,7 +2323,7 @@ async function isFallbackSearchBlocked(page, engine) {
   return true;
 }
 
-async function rotateGoogleTab(userId, sessionKey, tabId, previousTabState, reason, reqId) {
+async function rotateGoogleTab(userId, sessionKey, tabId, previousTabState, reason, reqId, res) {
   if (!previousTabState?.lastRequestedUrl || !isGoogleSearchUrl(previousTabState.lastRequestedUrl)) return null;
   if ((previousTabState.googleRetryCount || 0) >= 3) return null;
 
@@ -2336,7 +2339,7 @@ async function rotateGoogleTab(userId, sessionKey, tabId, previousTabState, reas
   const session = await getSession(userId);
   const group = getTabGroup(session, sessionKey);
   const { page, lease } = await createLeasedPage(session);
-  const tabState = createTabState(page);
+  const tabState = createTabState(page, res);
   tabState.googleRetryCount = (previousTabState.googleRetryCount || 0) + 1;
   tabState.lastRequestedUrl = previousTabState.lastRequestedUrl;
   attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
@@ -2966,7 +2969,7 @@ app.post('/pressure/cleanup', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       429:
- *         description: Tab capacity is occupied by active tabs or in-flight tab opens.
+ *         description: No capacity for this open. At most one idle tab from the same group can be recycled. Close a tab or retry after active requests finish.
  *         content:
  *           application/json:
  *             schema:
@@ -3053,7 +3056,7 @@ app.post('/tabs', async (req, res) => {
       const group = getTabGroup(session, resolvedSessionKey);
 
       const tabId = fly.makeTabId();
-      let tabState = createTabState(page);
+      let tabState = createTabState(page, res);
       attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
       group.set(tabId, tabState);
       createdTabId = tabId;
@@ -3088,9 +3091,9 @@ app.post('/tabs', async (req, res) => {
               await closeSession(key, oldSession, { reason: 'proxy_retry_rotate', clearDownloads: true, clearLocks: true });
             }
             session = await getSession(userId, { trace: !!trace });
-            const retryGroup = getTabGroup(session, resolvedSessionKey);
             const { page: retryPage, lease: retryLease } = await createLeasedPage(session, reservePage);
-            tabState = createTabState(retryPage);
+            const retryGroup = getTabGroup(session, resolvedSessionKey);
+            tabState = createTabState(retryPage, res);
             page = retryPage;
             tabState.lastRequestedUrl = url;
             attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
@@ -3457,7 +3460,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           const replacementLease = createdPage.lease;
           let replacementAttached = false;
           try {
-            tabState = createTabState(replacementPage);
+            tabState = createTabState(replacementPage, res);
             tabState.googleRetryCount = previousTabState.googleRetryCount || 0;
             attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
             group.set(tabId, tabState);
@@ -3547,7 +3550,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           session = await getSession(userId);
           const group = getTabGroup(session, currentSessionKey);
           const { page, lease } = await createLeasedPage(session);
-          tabState = createTabState(page);
+          tabState = createTabState(page, res);
           tabState.googleRetryCount = previousRetryCount + 1;
           attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
           group.set(tabId, tabState);
@@ -3905,7 +3908,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
         const blocked = await isGoogleSearchBlocked(tabState.page);
         const unavailable = !blocked && await isGoogleUnavailable(tabState.page);
         if (blocked || unavailable) {
-          const rotated = await rotateGoogleTab(userId, found.listItemId, req.params.tabId, tabState, blocked ? 'google_search_block_snapshot' : 'google_search_unavailable_snapshot', req.reqId);
+          const rotated = await rotateGoogleTab(userId, found.listItemId, req.params.tabId, tabState, blocked ? 'google_search_block_snapshot' : 'google_search_unavailable_snapshot', req.reqId, res);
           if (rotated) tabState = rotated.tabState;
         }
       }
@@ -6602,6 +6605,7 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
 
+    trackTabRequest(tabState, res);
     pluginEvents.emit('tab:evaluate', { userId, tabId: req.params.tabId, expression });
     // The idle reapers count tool calls, not running scripts, so a running evaluate holds its tab
     // busy until it settles or reaches its deadline (a script may never settle).
@@ -6629,10 +6633,6 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
     handleRouteError(err, req, res);
   }
 });
-
-function isEvaluating(tabState, now) {
-  return Array.from(tabState.evaluating ?? []).some((running) => running.until > now);
-}
 
 // Structured extraction using JSON Schema with x-ref hints
 /**
@@ -7565,7 +7565,7 @@ app.get('/tabs', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       429:
- *         description: Tab capacity is occupied by active tabs or in-flight tab opens.
+ *         description: No capacity for this open. At most one idle tab from the same group can be recycled. Close a tab or retry after active requests finish.
  */
 app.post('/tabs/open', async (req, res) => {
   try {
@@ -7585,7 +7585,7 @@ app.post('/tabs/open', async (req, res) => {
     let { page, lease } = await createLeasedPage(session, reservePage);
     let group = getTabGroup(session, listItemId);
     const tabId = fly.makeTabId();
-    let tabState = createTabState(page);
+    let tabState = createTabState(page, res);
     attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
     group.set(tabId, tabState);
     releasePageLease(session, lease);
@@ -7609,7 +7609,7 @@ app.post('/tabs/open', async (req, res) => {
         session = await getSession(userId);
         ({ page, lease } = await createLeasedPage(session, reservePage));
         group = getTabGroup(session, listItemId);
-        tabState = createTabState(page);
+        tabState = createTabState(page, res);
         attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
         group.set(tabId, tabState);
         releasePageLease(session, lease);
