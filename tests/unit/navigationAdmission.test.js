@@ -15,7 +15,7 @@ describe('queued navigation', () => {
     const busy = Promise.withResolvers();
     const first = lock.run(() => busy.promise, 300);
     const tabState = {};
-    const check = createNavigationGuard({ timeoutMs: 100, tabState, currentTab: () => tabState });
+    const check = createNavigationGuard({ timeoutMs: 100, session: {}, tabState, currentTab: () => tabState });
     const goto = jest.fn();
     const queued = lock.run(() => {
       check();
@@ -40,7 +40,7 @@ describe('queued navigation', () => {
     let registered = tabState;
     const recoverPage = jest.fn();
     const queued = schedule('user', () => {
-      const check = createNavigationGuard({ timeoutMs: 100, tabState, currentTab: () => registered });
+      const check = createNavigationGuard({ timeoutMs: 100, session: {}, tabState, currentTab: () => registered });
       check();
       return recoverPage();
     });
@@ -51,11 +51,34 @@ describe('queued navigation', () => {
     expect(recoverPage).not.toHaveBeenCalled();
   });
 
+  test.each(['user queue', 'browser setup'])('teardown during %s prevents lock recreation', async phase => {
+    const session = {};
+    const tabState = {};
+    const acquireLock = jest.fn();
+    const setup = Promise.withResolvers();
+    const check = createNavigationGuard({
+      timeoutMs: 100, session, tabState, currentTab: () => tabState,
+    });
+    // closeSession drains the locks before it removes the registered tab.
+    const navigate = async () => {
+      check();
+      await setup.promise;
+      check();
+      acquireLock();
+    };
+    if (phase === 'user queue') session._closing = true;
+    const pending = navigate();
+    session._closing = true;
+    setup.resolve();
+    await expect(pending).rejects.toThrow('Tab destroyed');
+    expect(acquireLock).not.toHaveBeenCalled();
+  });
+
   test('checks for a disconnected client again after setup', () => {
     const response = new EventEmitter();
     const tabState = { page: { isClosed: () => true } };
     const check = runWithRequestSignal(response, () => createNavigationGuard({
-      signal: requestSignal(), timeoutMs: 100, tabState, currentTab: () => tabState,
+      signal: requestSignal(), timeoutMs: 100, session: {}, tabState, currentTab: () => tabState,
     }));
     // A registered tab is still eligible for ordinary dead-page recovery.
     expect(check).not.toThrow();

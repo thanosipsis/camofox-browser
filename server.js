@@ -3297,7 +3297,7 @@ app.post('/tabs', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       410:
- *         description: The tab was destroyed while the navigation was queued.
+ *         description: The tab was removed or session teardown began before navigation could start.
  *         content:
  *           application/json:
  *             schema:
@@ -3326,6 +3326,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
       const checkAdmission = createNavigationGuard({
         signal: requestSignal(),
         timeoutMs: navigationRequestTimeoutMs(),
+        session,
         tabState: found.tabState,
         currentTab: () => sessions.get(normalizeUserId(userId))?.tabGroups.get(found.listItemId)?.get(tabId),
       });
