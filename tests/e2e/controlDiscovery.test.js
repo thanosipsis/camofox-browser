@@ -69,3 +69,39 @@ test('guarded clicks refuse reordered duplicates and still click a unique target
     await client.cleanup();
   }
 });
+
+test('guarded pointer clicks recheck native submission, method and owner with an unchanged name', async () => {
+  const { serverUrl, testSiteUrl } = getSharedEnv();
+  const client = createClient(serverUrl);
+  try {
+    const { tabId } = await client.createTab(testSiteUrl + '/click-refs');
+    await client.evaluate(tabId, `document.body.innerHTML =
+      '<form id="report" method="post"></form><form id="other" method="post"></form>' +
+      '<button type="button" form="report">Continue</button>';
+      window.clicks = 0;
+      document.querySelector('button').onclick = () => ++window.clicks;
+      document.addEventListener('submit', event => event.preventDefault())`);
+    const first = await client.getSnapshot(tabId);
+    const ref = first.snapshot.match(/button "Continue" \[(e\d+)\]/)?.[1];
+    expect(ref).toBeDefined();
+    const change = (expression) => client.evaluate(tabId, `document.querySelector('button').${expression}`);
+    const click = (method, id) => client.click(tabId, {
+      ref, expected_form_method: method, expected_form_id: id,
+    });
+
+    await change("removeAttribute('type')");
+    const mismatch = { ok: false, code: 'semantic_target_mismatch' };
+    expect(await click('none')).toMatchObject(mismatch);
+    await change("setAttribute('formmethod', 'get')");
+    expect(await click('post', 'report')).toMatchObject(mismatch);
+    await change("removeAttribute('formmethod')");
+    await change("setAttribute('form', 'other')");
+    expect(await click('post', 'report')).toMatchObject(mismatch);
+    expect(await client.evaluate(tabId, 'window.clicks')).toMatchObject({ result: 0 });
+
+    expect(await click('post', 'other')).toMatchObject({ ok: true });
+    expect(await client.evaluate(tabId, 'window.clicks')).toMatchObject({ result: 1 });
+  } finally {
+    await client.cleanup();
+  }
+});

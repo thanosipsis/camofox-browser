@@ -117,7 +117,7 @@ export const TOOL_DEFS = [
     description:
       'Click an element in a Camoufox tab by ref (e.g., e1), CSS selector, or exact {x, y} coordinates. ' +
       'Coordinates pair with the screenshotAnnotations from camofox_snapshot. ' +
-      'Optionally pass expected_role and/or expected_accessible_name to require a current, unambiguous target in the observed document and frame.' +
+      'Optionally pass expected_role and/or expected_accessible_name to require a current, unambiguous target in the observed document and frame. ' +
       'If activeTabId and activeTabUrl are returned, they identify the single popup observed from the clicked tab. ' +
       'If the outcome is uncertain, inspect the page or verify the result before deciding whether to click again.',
     inputSchema: {
@@ -147,6 +147,14 @@ export const TOOL_DEFS = [
         expected_accessible_name: {
           type: 'string',
           description: 'Assert the resolved target has this accessible name before clicking',
+        },
+        expected_form_method: {
+          type: 'string', enum: ['none', 'get', 'post', 'dialog'],
+          description: 'Single pointer click by native button ref only. Check for no native submission (none) or this effective method. Page handlers and later changes can still submit.',
+        },
+        expected_form_id: {
+          type: 'string', minLength: 1, maxLength: 512,
+          description: 'With expected_form_method, also require this exact unique HTML form owner ID.',
         },
       },
       required: ['tabId'],

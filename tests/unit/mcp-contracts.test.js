@@ -100,6 +100,10 @@ describe('TOOL_DEFS', () => {
     expect(schema.properties.expectedVisible.type).toBe('string');
     expect(schema.properties.expected_role.type).toBe('string');
     expect(schema.properties.expected_accessible_name.type).toBe('string');
+    expect(schema.properties.expected_form_method.enum).toEqual(['none', 'get', 'post', 'dialog']);
+    expect(schema.properties.expected_form_id.type).toBe('string');
+    const guard = { ref: 'e2', expected_form_method: 'post', expected_form_id: 'report' };
+    expect(buildRequest('camofox_click', { tabId: 't1', ...guard }, CTX).body).toEqual({ ...guard, userId: 'u1' });
   });
 
   test('snapshot exposes an optional annotateScreenshot boolean', () => {

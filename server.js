@@ -60,6 +60,7 @@ import { selectOption } from './lib/select-option.js';
 import { typeIntoPage, TypeTimeoutError, typeValidationError } from './lib/type-interaction.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
 import { activateButton, activationError } from './lib/keyboard-activation.js';
+import { clickFormError, matchesClickForm } from './lib/click-form.js';
 import { waitForClickReadiness } from './lib/click-readiness.js';
 import { MAX_PAGE_WAIT_TIMEOUT_MS, SELECTOR_WAIT_STATES, navigatePage, waitForPageReady } from './lib/page-readiness.js';
 import { clickFailure, createClickObserver, dispatchLocatorClick, recordClickPopup } from './lib/click-outcome.js';
@@ -2664,7 +2665,8 @@ async function getAriaSnapshot(page) {
 
 // Bind guarded clicks to one current element in the original frame/document.
 // A strict lookup also rejects duplicates that were omitted from the snapshot.
-async function guardedClickTarget(tabState, ref, expectedRole, expectedAccessibleName, timeout) {
+async function guardedClickTarget(tabState, ref, expected, remainingBudget) {
+  const { role: expectedRole, accessibleName: expectedAccessibleName, formMethod } = expected;
   const { page, refs: previousRefs } = tabState;
   const { refs, snapshot } = await captureTabSnapshot(page);
   tabState.refs = refs;
@@ -2674,9 +2676,12 @@ async function guardedClickTarget(tabState, ref, expectedRole, expectedAccessibl
     || normalizedAccessibleName(current?.name) === normalizedAccessibleName(expectedAccessibleName);
   if (roleMatches && nameMatches && page === tabState.page && isSameUniqueRef(ref, previousRefs, refs)) {
     const locator = refLocator(page, current, { strict: true });
+    const timeout = Math.max(1, Math.min(500, remainingBudget()));
     const target = await locator?.elementHandle({ timeout }).catch(() => null);
     if (target) {
-      if (page === tabState.page && refLocator(page, current, { strict: true })) return { target };
+      const formMatches = formMethod === undefined || (current.role === 'button'
+        && await matchesClickForm(locator, target, expected, remainingBudget));
+      if (formMatches && page === tabState.page && refLocator(page, current, { strict: true })) return { target };
       await target.dispose().catch(() => {});
     }
   }
@@ -2689,12 +2694,11 @@ async function guardedClickTarget(tabState, ref, expectedRole, expectedAccessibl
       code: 'semantic_target_mismatch',
       retryable: true,
       recovery: 'use_returned_snapshot',
-      error: 'The referenced element changed or could not be uniquely resolved. No click was performed; use the returned snapshot and a current, unambiguous ref.',
+      error: formMethod === undefined
+        ? 'The referenced element changed or could not be uniquely resolved. No click was performed; use the returned snapshot and a current, unambiguous ref.'
+        : 'The target or its form preconditions could not be verified. No click was performed. Inspect the current form before trying again.',
       ref,
-      expected: {
-        ...(expectedRole ? { role: expectedRole } : {}),
-        ...(expectedAccessibleName !== undefined ? { accessibleName: expectedAccessibleName } : {}),
-      },
+      expected,
       actual: current ? { role: current.role, accessibleName: current.name } : null,
       url: tabState.page.url(),
       snapshot: snapshot || '',
@@ -4360,6 +4364,15 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *               expected_accessible_name:
  *                 type: string
  *                 description: Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this accessible name. Returns semantic_target_mismatch with a fresh snapshot when the check fails.
+ *               expected_form_method:
+ *                 type: string
+ *                 enum: [none, get, post, dialog]
+ *                 description: Single pointer click by native button ref only. Check for no native submission (none) or this effective submit method before dispatch. Page handlers and later changes can still cause submission.
+ *               expected_form_id:
+ *                 type: string
+ *                 minLength: 1
+ *                 maxLength: 512
+ *                 description: With expected_form_method, also require this exact unique HTML form owner ID.
  *     responses:
  *       200:
  *         description: Click result or semantic target mismatch. A unique popup observed from the clicked tab can be returned.
@@ -4418,7 +4431,8 @@ app.post('/tabs/:tabId/click', async (req, res) => {
   
   try {
     const { userId, ref, selector, coordinates, expected_role: expectedRoleInput, expected_accessible_name: expectedAccessibleNameInput } = req.body;
-    const validationError = activationError(req.body);
+    const { expected_form_method: formMethod, expected_form_id: formId } = req.body;
+    const validationError = activationError(req.body) || clickFormError(req.body);
     if (validationError) return res.status(400).json({ error: validationError });
     const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
       ? expectedRoleInput.trim().toLowerCase()
@@ -4464,7 +4478,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
         }
         await dispatchLocatorClick(click, () => clickWithDownloadGuard(tabState, () => locator.click({
           timeout: Math.max(1, Math.min(3000, remainingBudget())),
-          ...(onGoogleSerp ? { force: true } : {}),
+          ...(onGoogleSerp && formMethod === undefined ? { force: true } : {}),
         })));
       };
       
@@ -4485,10 +4499,10 @@ app.post('/tabs/:tabId/click', async (req, res) => {
         const clickedUrl = tabState.page.url();
         tabState.visitedUrls.add(clickedUrl);
         return { ok: true, ...click.details(), refsAvailable: false };
-      } else if (ref && (expectedRole || expectedAccessibleName !== undefined)) {
-        const { target, mismatch } = await guardedClickTarget(
-          tabState, ref, expectedRole, expectedAccessibleName, Math.max(1, Math.min(500, remainingBudget())),
-        );
+      } else if (ref && (expectedRole || expectedAccessibleName !== undefined || formMethod !== undefined)) {
+        const { target, mismatch } = await guardedClickTarget(tabState, ref, {
+          role: expectedRole, accessibleName: expectedAccessibleName, formMethod, formId,
+        }, remainingBudget);
         if (mismatch) return mismatch;
         try {
           if (req.body.activation === 'keyboard') {
