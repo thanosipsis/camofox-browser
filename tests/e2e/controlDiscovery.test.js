@@ -105,3 +105,22 @@ test('guarded pointer clicks recheck native submission, method and owner with an
     await client.cleanup();
   }
 });
+
+test('input metadata honors autocomplete hints and the external form owner', async () => {
+  const { serverUrl, testSiteUrl } = getSharedEnv();
+  const client = createClient(serverUrl);
+  try {
+    const { tabId } = await client.createTab(testSiteUrl + '/click-refs');
+    await client.evaluate(tabId, `document.body.innerHTML =
+      '<form id="report" method="post"><input aria-label="First" autocomplete="cc-number"></form>' +
+      '<input aria-label="Second" form="report">'`);
+    await client.getSnapshot(tabId);
+    const { inputs } = await client.request('GET', `/tabs/${tabId}/actionables?userId=${client.userId}`);
+    expect(inputs.map(input => input.label)).toEqual(['First', 'Second']);
+    for (const input of inputs) {
+      expect(input.form).toMatchObject({ method: 'post', sensitiveSignals: { payment: true } });
+    }
+  } finally {
+    await client.cleanup();
+  }
+});

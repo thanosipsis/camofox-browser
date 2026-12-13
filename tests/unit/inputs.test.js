@@ -179,3 +179,15 @@ test.each([
   const [input] = await inputsForRefs(page, new Map([['e1', field('Query')]]), Infinity);
   expect(input.form.sensitiveSignals.payment).toBe(payment);
 });
+
+test('recognizes raw form hints when the browser does not reflect autocomplete tokens', async () => {
+  const { page, document } = inputPage(`
+    <form id="p"><input id="a" autocomplete="section-a cc-number"></form>
+    <input id="q" form="p" autocomplete="one-time-code">
+  `, { 'textbox:Search': ['q'] });
+  for (const input of document.querySelectorAll('input')) {
+    Object.defineProperty(input, 'autocomplete', { value: '' });
+  }
+  const [fieldInfo] = await inputsForRefs(page, new Map([['e1', field('Search')]]), Infinity);
+  expect(fieldInfo.form.sensitiveSignals).toMatchObject({ payment: true, oneTimeCode: true });
+});

@@ -110,3 +110,17 @@ test('leaves duplicate and misidentified submitters unresolved and scopes matche
     frameName: 'embedded', frameUrl: frameInfo.url, submitControls: [{ ref: 'e6', method: 'post' }],
   });
 });
+
+test('sensitive selects omit options when autocomplete is available only in markup', async () => {
+  const page = documentScope(`
+    <form>
+      <select id="entry" autocomplete="section-a billing cc-exp-year">
+        <option value="private">private</option>
+      </select>
+      <select id="plain"><option value="public">public</option></select>
+    </form>
+  `);
+  const { forms } = await extractPageStructure(page);
+  expect(forms[0].fields[0].options).toBeUndefined();
+  expect(forms[0].fields[1].options[0].value).toBe('public');
+});
