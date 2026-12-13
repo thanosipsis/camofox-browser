@@ -714,7 +714,18 @@ function memoryCapResponse(res, mem) {
 
 const runUserOperation = createUserConcurrency({ limit: MAX_CONCURRENT_PER_USER });
 
-async function withUserLimit(userId, operation) {
+function withUserLimit(userId, operation) {
+  return scheduleUserOperation(userId, operation);
+}
+
+// Capture the exact lock used for admission. A replacement tab with the
+// same ID must never inherit a queued read from a drained lock.
+function withTabRead(userId, tabId, operation, timeoutMs, onTimeout) {
+  const lock = getTabLock(tabId);
+  return scheduleUserOperation(userId, () => lock.run(operation, timeoutMs, onTimeout, requestSignal()), lock);
+}
+
+async function scheduleUserOperation(userId, operation, lock) {
   return runUserOperation(normalizeUserId(userId), async () => {
     healthState.activeOps++;
     try {
@@ -724,7 +735,7 @@ async function withUserLimit(userId, operation) {
     } finally {
       healthState.activeOps--;
     }
-  }, requestSignal());
+  }, requestSignal(), lock);
 }
 
 async function safePageClose(page) {
@@ -3885,7 +3896,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
     let { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
     const timeoutMs = requestTimeoutMs();
-    const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
+    const result = await withTabRead(userId, tabId, async () => {
       // Include capture and screenshot time, leaving room to return the response.
       const annotationDeadline = performance.now() + timeoutMs - Math.min(500, timeoutMs / 10);
       if (options.offset === 0 && !options.snapshotId && proxyPool?.canRotateSessions && isGoogleSearchUrl(tabState.lastRequestedUrl || '')) {
@@ -3898,7 +3909,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
       }
 
       return snapshotResponse(tabState, options, req.query, annotationDeadline);
-    }, timeoutMs));
+    }, timeoutMs);
 
     if (options.offset === 0) {
       pluginEvents.emit('tab:snapshot', { userId, tabId, snapshot: result.snapshot });
@@ -4042,7 +4053,7 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
     if (!found) return tabNotFoundResponse(res, req.params.tabId);
     session.lastAccess = Date.now();
 
-    const result = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
+    const result = await withTabRead(userId, req.params.tabId, async () => {
       const { tabState } = found;
       tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
       const deadline = performance.now() + Math.min(1000, HANDLER_TIMEOUT_MS / 2);
@@ -4052,7 +4063,7 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
         actionables: await actionablesForRefs(page, refs, limit, deadline),
         ...(req.query.includeInputs === 'false' ? { inputs: [] } : await inputsForRefs(page, refs, deadline)),
       };
-    }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
+    }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId));
     res.json(result);
   } catch (err) {
     log('error', 'actionables failed', { reqId: req.reqId, tabId: req.params.tabId, error: err.message });
@@ -4132,12 +4143,12 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
     if (!found) return tabNotFoundResponse(res, req.params.tabId);
     session.lastAccess = Date.now();
 
-    const table = await withUserLimit(userId, () => withTabLock(req.params.tabId, () => extractTableRows(
+    const table = await withTabRead(userId, req.params.tabId, () => extractTableRows(
       found.tabState.page,
       req.params.tableId,
       offset,
       limit,
-    ), HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
+    ), HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId));
     if (!table) return res.status(404).json({ error: 'Rendered table not found or unavailable' });
     res.json({ url: found.tabState.page.url(), ...table });
   } catch (err) {
@@ -7922,8 +7933,8 @@ app.get('/snapshot', async (req, res) => {
 
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
-    const result = await withUserLimit(userId, () => withTabLock(targetId,
-      () => snapshotResponse(tabState, options, req.query), requestTimeoutMs()));
+    const result = await withTabRead(userId, targetId,
+      () => snapshotResponse(tabState, options, req.query), requestTimeoutMs());
     res.json({ ok: true, format: 'aria', targetId, ...result });
   } catch (err) {
     handleSnapshotError(err, req, res);
