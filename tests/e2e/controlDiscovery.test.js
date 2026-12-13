@@ -39,3 +39,33 @@ test('an empty rebuild invalidates old controls and a renamed target cannot be c
     await client.cleanup();
   }
 });
+
+test('guarded clicks refuse reordered duplicates and still click a unique target', async () => {
+  const { serverUrl, testSiteUrl } = getSharedEnv();
+  const client = createClient(serverUrl);
+  try {
+    const { tabId } = await client.createTab(testSiteUrl + '/click-refs');
+    await client.evaluate(tabId, `document.body.innerHTML =
+      '<button id="first" onclick="document.body.dataset.clicked = this.id">Continue</button>' +
+      '<button id="second" onclick="document.body.dataset.clicked = this.id">Continue</button>' +
+      '<button id="unique" onclick="document.body.dataset.clicked = this.id">Inspect</button>'`);
+    const first = await client.getSnapshot(tabId);
+    const duplicateRef = first.snapshot.match(/button "Continue" \[(e\d+)\]/)?.[1];
+    expect(duplicateRef).toBeDefined();
+    await client.evaluate(tabId, 'document.body.prepend(document.getElementById("second"))');
+    const result = await client.click(tabId, {
+      ref: duplicateRef, expected_role: 'button', expected_accessible_name: 'Continue',
+    });
+    expect(result).toMatchObject({ ok: false, code: 'semantic_target_mismatch' });
+    expect(await client.evaluate(tabId, 'document.body.dataset.clicked || "none"')).toMatchObject({ result: 'none' });
+
+    const uniqueRef = result.snapshot.match(/button "Inspect" \[(e\d+)\]/)?.[1];
+    expect(uniqueRef).toBeDefined();
+    expect(await client.click(tabId, {
+      ref: uniqueRef, expected_role: 'button', expected_accessible_name: 'Inspect',
+    })).toMatchObject({ ok: true });
+    expect(await client.evaluate(tabId, 'document.body.dataset.clicked')).toMatchObject({ result: 'unique' });
+  } finally {
+    await client.cleanup();
+  }
+});

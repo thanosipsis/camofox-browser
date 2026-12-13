@@ -22,7 +22,7 @@ describe('timed-out tab operations', () => {
     const clickStart = source.indexOf("app.post('/tabs/:tabId/click'");
     const clickRoute = source.slice(clickStart, source.indexOf("app.post('/tabs/:tabId/upload'", clickStart));
 
-    for (const action of ['move', 'down', 'up']) {
+    for (const action of ['move', 'click']) {
       expect(clickRoute).toContain(`withTimeout(tabState.page.mouse.${action}`);
     }
     expect(clickRoute).toContain("destroyTimedOutTab(session, tabId, 'operation_timeout', userId)");

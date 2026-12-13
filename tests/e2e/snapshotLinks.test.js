@@ -45,9 +45,12 @@ describe('Snapshot and Links', () => {
           id: 'report-filters',
           method: 'get',
           fields: expect.arrayContaining([
-            expect.objectContaining({ id: 'period', name: 'period', value: 'year', role: 'combobox', ref: expect.any(String) }),
-            expect.objectContaining({ id: 'from', name: 'from', value: '2022-01-01', role: 'textbox', ref: expect.any(String) }),
+            expect.objectContaining({ id: 'period', name: 'period', role: 'combobox', ref: expect.any(String) }),
+            expect.objectContaining({ id: 'from', name: 'from', role: 'textbox', ref: expect.any(String) }),
           ]),
+          submitControls: [expect.objectContaining({
+            id: 'show-report', label: 'Show Report', method: 'get', ref: expect.any(String), refStatus: 'resolved',
+          })],
         })],
         tables: [expect.objectContaining({
           id: 'sales',
@@ -61,9 +64,13 @@ describe('Snapshot and Links', () => {
           availableDimensions: ['Product', 'Quantity'],
         })],
       });
-      const token = snapshot.structure.forms[0].fields.find((field) => field.id === 'api_token');
+      const fields = snapshot.structure.forms[0].fields;
+      const token = fields.find((field) => field.id === 'api_token');
       expect(token).toBeDefined();
-      expect(token.value).toBeUndefined();
+      expect(fields.every((field) => field.value === undefined)).toBe(true);
+      expect(fields.find((field) => field.id === 'period').options).toEqual([
+        { label: 'Month', value: 'month' }, { label: 'Year', value: 'year' },
+      ]);
     } finally {
       await client.cleanup();
     }

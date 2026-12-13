@@ -632,7 +632,7 @@
             }
           },
           "429": {
-            "description": "Tab limit reached.",
+            "description": "Tab capacity is occupied by active tabs or in-flight tab opens.",
             "content": {
               "application/json": {
                 "schema": {
@@ -760,6 +760,11 @@
                     "type": "string",
                     "description": "Search query for macro."
                   },
+                  "deferRefs": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Skip rebuilding element refs on ordinary URL navigation. Take a fresh snapshot before using refs. Search flows keep their own observation behavior."
+                  },
                   "sessionKey": {
                     "type": "string"
                   },
@@ -787,6 +792,10 @@
                     },
                     "url": {
                       "type": "string"
+                    },
+                    "refsAvailable": {
+                      "type": "boolean",
+                      "description": "Whether the navigation produced element refs."
                     },
                     "httpStatus": {
                       "type": "integer",
@@ -821,6 +830,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "A navigation transport failure can close the session at the failure threshold. If recovery is create_new_tab, open a fresh tab before proceeding.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -831,7 +850,7 @@
           "Content"
         ],
         "summary": "Accessibility snapshot",
-        "description": "Returns accessibility tree text and element refs from the same capture. An unavailable capture returns empty text and no refs. Supports pagination via offset.",
+        "description": "Returns accessibility tree text and element refs from the same capture. An unavailable capture returns empty text, no refs, and captureStatus unavailable. Supports pagination via offset.",
         "parameters": [
           {
             "name": "tabId",
@@ -868,6 +887,47 @@
               "type": "integer"
             },
             "description": "Character offset for paginated retrieval."
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "full",
+                "compact",
+                "changed"
+              ],
+              "default": "full"
+            },
+            "description": "Compact retains controls and key accessibility context. Changed compares against a matching snapshotId, or starts with a full view."
+          },
+          {
+            "name": "scopeRef",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Restrict text to a current element ref and its subtree."
+          },
+          {
+            "name": "maxChars",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 80000
+            },
+            "description": "Cap text characters per page. Explicit caps use contiguous pages."
+          },
+          {
+            "name": "snapshotId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Required with offset for non-default views. On the first page of changed mode, use this as the baseline."
           },
           {
             "name": "includeScreenshot",
@@ -907,6 +967,26 @@
                     "snapshot": {
                       "type": "string"
                     },
+                    "snapshotId": {
+                      "type": "string",
+                      "format": "uuid",
+                      "nullable": true
+                    },
+                    "snapshotKind": {
+                      "type": "string",
+                      "enum": [
+                        "full",
+                        "delta",
+                        "unchanged"
+                      ]
+                    },
+                    "captureStatus": {
+                      "type": "string",
+                      "enum": [
+                        "available",
+                        "unavailable"
+                      ]
+                    },
                     "structure": {
                       "type": "object",
                       "description": "Optional bounded read-only DOM summary of forms and tables. The snapshot field remains unchanged."
@@ -924,15 +1004,36 @@
                       "type": "boolean"
                     },
                     "nextOffset": {
-                      "type": "integer"
+                      "type": "integer",
+                      "nullable": true
                     }
                   }
                 }
               }
             }
           },
+          "400": {
+            "description": "Invalid snapshot options.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Tab not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Snapshot or scope is stale. Request a fresh snapshot.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1164,7 +1265,8 @@
         "tags": [
           "Interaction"
         ],
-        "summary": "Wait for a selector or timeout",
+        "summary": "Wait for a selector state or page readiness",
+        "description": "A selector wait uses the first matching element and skips generic page settling. All wait phases share the timeout.",
         "parameters": [
           {
             "name": "tabId",
@@ -1189,11 +1291,37 @@
                     "type": "string"
                   },
                   "selector": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Playwright selector for a targeted wait."
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "attached",
+                      "detached",
+                      "visible",
+                      "hidden"
+                    ],
+                    "default": "visible",
+                    "description": "Element state to wait for when a selector is provided."
                   },
                   "timeout": {
                     "type": "integer",
-                    "description": "Max wait in ms."
+                    "minimum": 1,
+                    "maximum": 60000,
+                    "default": 10000,
+                    "description": "Total wait budget in milliseconds."
+                  },
+                  "waitForNetwork": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include network idle in a generic page readiness wait."
+                  },
+                  "dismissConsent": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Attempt to dismiss a consent dialog within the wait budget."
                   }
                 }
               }
@@ -1210,8 +1338,22 @@
                   "properties": {
                     "ok": {
                       "type": "boolean"
+                    },
+                    "ready": {
+                      "type": "boolean",
+                      "description": "Whether the requested condition was reached within the wait budget."
                     }
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid selector, state, or timeout.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -1282,13 +1424,27 @@
                       }
                     }
                   },
+                  "activation": {
+                    "type": "string",
+                    "enum": [
+                      "pointer",
+                      "keyboard"
+                    ],
+                    "default": "pointer",
+                    "description": "Keyboard requires an operator-enabled origin and a unique, reversible native button outside forms. Never use for a consequential action."
+                  },
+                  "expectedVisible": {
+                    "type": "string",
+                    "maxLength": 512,
+                    "description": "CSS selector that must become visible after keyboard activation. Required for keyboard only. Never retry an uncertain outcome automatically."
+                  },
                   "expected_role": {
                     "type": "string",
-                    "description": "Optional precondition. The click is refused with a 200 semantic_target_mismatch result (and a fresh snapshot) if the ref no longer resolves to this ARIA role."
+                    "description": "Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this ARIA role. Returns semantic_target_mismatch with a fresh snapshot when the check fails."
                   },
                   "expected_accessible_name": {
                     "type": "string",
-                    "description": "Optional precondition. The click is refused with a 200 semantic_target_mismatch result (and a fresh snapshot) if the ref no longer resolves to this accessible name."
+                    "description": "Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this accessible name. Returns semantic_target_mismatch with a fresh snapshot when the check fails."
                   }
                 }
               }
@@ -1297,11 +1453,39 @@
         },
         "responses": {
           "200": {
-            "description": "Click result with optional post-action snapshot.",
+            "description": "Click result or semantic target mismatch. A unique popup observed from the clicked tab can be returned.",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "url": {
+                      "type": "string",
+                      "description": "Current or last known URL of the clicked tab."
+                    },
+                    "activeTabId": {
+                      "type": "string",
+                      "description": "Managed tab ID of the live popup, when uniquely observed."
+                    },
+                    "activeTabUrl": {
+                      "type": "string",
+                      "description": "Current URL of the popup identified by activeTabId."
+                    },
+                    "tabClosed": {
+                      "type": "boolean",
+                      "description": "True if the clicked tab has closed."
+                    },
+                    "observationIncomplete": {
+                      "type": "boolean",
+                      "description": "True if the click completed but the post-click observation did not."
+                    },
+                    "refsAvailable": {
+                      "type": "boolean"
+                    }
+                  }
                 }
               }
             }
@@ -1327,7 +1511,17 @@
             }
           },
           "409": {
-            "description": "Page changed during the click; caller should take a fresh snapshot and retry with current refs.",
+            "description": "Click dispatch could not be confirmed. Inspect the current page or verify the result before deciding whether to click again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Keyboard activation is unavailable for the origin or control. No key was sent.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1594,7 +1788,7 @@
           "Interaction"
         ],
         "summary": "Type text into an element",
-        "description": "Types text into a focused element or a specific ref/selector.",
+        "description": "Fill a target or type keyboard events into the current focus or a specific ref/selector. The keyboard character count multiplied by at least 1 ms per character must fit within 10 seconds and the configured handler timeout.",
         "parameters": [
           {
             "name": "tabId",
@@ -1628,13 +1822,28 @@
                   "text": {
                     "type": "string"
                   },
-                  "clear": {
-                    "type": "boolean",
-                    "description": "Clear field before typing."
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "fill",
+                      "keyboard"
+                    ],
+                    "default": "fill"
+                  },
+                  "delay": {
+                    "type": "number",
+                    "default": 30,
+                    "minimum": 0,
+                    "maximum": 1000,
+                    "description": "Delay per character in keyboard mode, in milliseconds."
                   },
                   "submit": {
                     "type": "boolean",
                     "description": "Press Enter after typing."
+                  },
+                  "pressEnter": {
+                    "type": "boolean",
+                    "description": "Alias for submit."
                   }
                 }
               }
@@ -1674,6 +1883,16 @@
           },
           "409": {
             "description": "Page changed or target became invalid; caller should take a fresh snapshot and retry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Typing timed out. If input may have reached the page, retryable is false. An unfinished input action can cause the tab to close (tabKept is false).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2598,6 +2817,9 @@
           "404": {
             "description": "Tab not found."
           },
+          "413": {
+            "description": "Current resource exceeds the 50 MiB artifact limit."
+          },
           "415": {
             "description": "Current resource is not a PDF."
           }
@@ -2610,6 +2832,7 @@
           "Content"
         ],
         "summary": "List tab downloads",
+        "description": "Completed artifacts expire after 15 minutes.",
         "parameters": [
           {
             "name": "tabId",
@@ -2626,6 +2849,35 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "includeData",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Include base64-encoded content within the response byte budget. Use downloadUrl for files whose content was skipped."
+          },
+          {
+            "name": "maxBytes",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20971520,
+              "default": 20971520
+            },
+            "description": "Aggregate raw bytes to inline, capped at 20 MiB."
+          },
+          {
+            "name": "consume",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            },
+            "description": "Discard returned records. With includeData enabled, completed files are only discarded if their data is inlined."
           }
         ],
         "responses": {
@@ -2649,6 +2901,19 @@
                           },
                           "state": {
                             "type": "string"
+                          },
+                          "downloadUrl": {
+                            "type": "string"
+                          },
+                          "dataBase64": {
+                            "type": "string",
+                            "format": "byte"
+                          },
+                          "dataSkipped": {
+                            "type": "string",
+                            "enum": [
+                              "max_bytes_exceeded"
+                            ]
                           }
                         }
                       }
@@ -2706,7 +2971,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Raw download bytes.",
+            "description": "Stream of the completed download's raw bytes.",
             "content": {
               "application/octet-stream": {
                 "schema": {
@@ -3742,6 +4007,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Tab capacity is occupied by active tabs or in-flight tab opens."
           }
         }
       }
@@ -3905,7 +4173,7 @@
           "Legacy"
         ],
         "summary": "Snapshot (OpenClaw format)",
-        "description": "Snapshot with targetId/userId as query params. Snapshot text and refs come from the same capture. An unavailable capture returns empty text and no refs.",
+        "description": "Snapshot with targetId/userId as query params. Snapshot text and refs come from the same capture. An unavailable capture returns empty text, no refs, and captureStatus unavailable.",
         "deprecated": true,
         "parameters": [
           {
@@ -3937,6 +4205,47 @@
             "schema": {
               "type": "integer"
             }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "full",
+                "compact",
+                "changed"
+              ],
+              "default": "full"
+            },
+            "description": "Compact retains controls and key accessibility context. Changed compares against a matching snapshotId, or starts with a full view."
+          },
+          {
+            "name": "scopeRef",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Restrict text to a current element ref and its subtree."
+          },
+          {
+            "name": "maxChars",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 80000
+            },
+            "description": "Cap text characters per page. Explicit caps use contiguous pages."
+          },
+          {
+            "name": "snapshotId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Required with offset for non-default views. On the first page of changed mode, use this as the baseline."
           },
           {
             "name": "includeScreenshot",
@@ -3980,6 +4289,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Snapshot or scope is stale. Request a fresh snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -3990,7 +4309,7 @@
           "Legacy"
         ],
         "summary": "Combined action (OpenClaw format)",
-        "description": "Routes to click/type/scroll/press/etc based on \"kind\" parameter. Clicks use a bounded wait for transient page content before refreshing refs.",
+        "description": "Routes to click/type/scroll/press/etc based on \"kind\" parameter. Clicks use a bounded wait for transient page content before refreshing refs. Type uses the keyboard limits documented for /tabs/{tabId}/type.",
         "deprecated": true,
         "requestBody": {
           "required": true,
@@ -4022,6 +4341,26 @@
                   "text": {
                     "type": "string"
                   },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "fill",
+                      "keyboard"
+                    ],
+                    "default": "fill"
+                  },
+                  "delay": {
+                    "type": "number",
+                    "default": 30,
+                    "minimum": 0,
+                    "maximum": 1000
+                  },
+                  "submit": {
+                    "type": "boolean"
+                  },
+                  "pressEnter": {
+                    "type": "boolean"
+                  },
                   "key": {
                     "type": "string"
                   },
@@ -4038,7 +4377,7 @@
         },
         "responses": {
           "200": {
-            "description": "Action result.",
+            "description": "Action result. Clicks can include activeTabId and activeTabUrl for a uniquely observed popup.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4059,6 +4398,26 @@
           },
           "404": {
             "description": "Tab not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Click dispatch could not be confirmed. Inspect the current page or verify the result before deciding whether to click again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Type action timed out. If input may have reached the page, retryable is false.",
             "content": {
               "application/json": {
                 "schema": {

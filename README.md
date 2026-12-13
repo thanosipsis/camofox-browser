@@ -13,6 +13,8 @@
   </p>
 </div>
 
+See [Browser interactions](docs/browser-interactions.md) for versioned snapshots, selector waits, action safeguards and resource limits. MCP snapshots now default to text. Request a screenshot explicitly when needed.
+
 <br/>
 
 > <a href="https://askjo.ai?ref=camofox"><img src="jo-logo.png" alt="Jo" width="80" height="80" align="left" /></a>

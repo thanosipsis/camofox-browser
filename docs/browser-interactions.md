@@ -1,0 +1,29 @@
+# Browser interactions
+
+## Read only what the next step needs
+
+After an ordinary URL navigation, set `deferRefs: true` if your next call is a snapshot. This clears the old refs and skips the intermediate ref build. Omit it when you need refs immediately. For a known page state, POST to `/tabs/:id/wait` with a selector, an optional state (visible, hidden, attached or detached) and an integer timeout in milliseconds from 1 through 60000. The first match determines readiness. Check `ready` even on HTTP 200. Consent handling requires an explicit boolean opt-in.
+
+A default snapshot still returns the accessibility tree. MCP now requests text by default. Set `includeScreenshot: true` for a PNG. Annotations also request a screenshot. Use these query options on GET `/tabs/:id/snapshot` or the corresponding tool arguments.
+
+| Option | When to use it |
+| --- | --- |
+| `mode=compact` | Keep controls and essential context. |
+| `scopeRef=e3` | Inspect one subtree using a ref from the preceding capture. |
+| `maxChars=4000` | Page through contiguous text. Accepted range is 1–80000. |
+| `offset=4000&snapshotId=…` | Use the prior response's nextOffset and snapshotId together to continue the frozen text. |
+| `mode=changed&snapshotId=…` | Compare with the last capture. Check snapshotKind for full, delta or unchanged. |
+
+Only the latest view is retained per tab. A stale cursor returns HTTP 409. Start a fresh snapshot and discard the previous cursor and refs. Older offset-only clients retain default full pagination. A new screenshot shows the live page even on a text continuation. Check `captureStatus` to distinguish unavailable data from an empty page. A projection retains the full interaction ref table. Compact, scoped and change views omit structure. On actionables, set `includeInputs=false` if only controls are needed. The [read-only target plan](../examples/read-only-target-plan.md) resolves several exact targets in one observation.
+
+## Dispatch once and verify
+
+Use an observed ref with `expected_role` and `expected_accessible_name` for guarded clicks. A semantic mismatch means no click occurred. Inspect the returned snapshot. A unique popup can add `activeTabId` and `activeTabUrl`. Validate that URL independently before switching tabs. Confirm the intended effect after any action. Never replay a click or typing operation automatically on an unknown outcome, a timeout or a transport failure. Check `retryable`, `observationIncomplete`, `tabKept` and the current page first. Keyboard typing accepts 0–1000 ms of delay per character within a maximum nominal 10-second input budget.
+
+Pointer clicks are the default. Operators can enable experimental keyboard activation for reversible controls by setting `CAMOFOX_KEYBOARD_ORIGINS` to comma-separated exact HTTP(S) origins, including non-default ports. Leave this unset for general browsing. The client must request `activation: "keyboard"`, supply both guards and a button ref, and specify a CSS selector in `expectedVisible` that becomes visible only on success. Only unique, visible native buttons of type button outside forms in the main document qualify. An ineligible control returns HTTP 422. A missing effect after Enter returns HTTP 409 with `click_outcome_unknown`. There is no automatic pointer fallback. Never enable this path for consequential actions.
+
+## Resource and privacy limits
+
+Tab creation can return HTTP 429 under capacity pressure. Close unused tabs before retrying. Inline download listings share a 20 MiB raw-byte budget. Retrieve omitted data from downloadUrl before closing the tab. Browser download capture is bounded at 50 MiB per file.
+
+Use request IDs, route templates, status and duration to troubleshoot. Diagnostic identifiers rotate when the server restarts. Traces can include page data and screenshots. Request them only when needed. Archive retention runs at startup and every five minutes. Treat raw accessibility text, URLs, downloads, screenshots and traces as sensitive even though structured form fields omit populated values and selection state.

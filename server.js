@@ -1,10 +1,12 @@
 import { Camoufox, launchOptions } from 'camoufox-js';
 import { VirtualDisplay } from 'camoufox-js/dist/virtdisplay.js';
+import { diagnosticError, diagnosticFields, diagnosticRequest } from './lib/diagnostics.js';
 import { firefox } from 'playwright-core';
 import express from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
+import { pipeline } from 'node:stream/promises';
 import { expandMacro } from './lib/macros.js';
 import { getSearchFallbacks } from './lib/search-fallbacks.js';
 import { hasGoogleOrganicResults } from './lib/google-serp.js';
@@ -16,10 +18,12 @@ import { createPluginEvents, loadPlugins, typeEventPayload } from './lib/plugins
 import { requireAuth, accessKeyMiddleware, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
 import { createStorageStateExportHandler } from './lib/storage-state.js';
 import { MIN_USABLE_POPUP, POPUP_RESIZE_TARGET, shouldResizePopup } from './lib/popup-sizing.js';
-import { windowSnapshot } from './lib/snapshot.js';
-import { extractPageStructure, extractTableRows, attachStructureRefs } from './lib/page-structure.js';
+import { cachedSnapshotView, createSnapshotView, snapshotOptions, snapshotViewResponse, staleSnapshot } from './lib/snapshot-view.js';
+import { getPageRevision } from './lib/ref-locator.js';
+import { extractPageStructure, extractTableRows } from './lib/page-structure.js';
 import {
   MAX_DOWNLOAD_INLINE_BYTES,
+  cleanupExpiredDownloads,
   clearTabDownloads,
   clearSessionDownloads,
   attachDownloadListener,
@@ -29,14 +33,14 @@ import {
   captureFetchedResource,
   MAX_FETCHED_RESOURCE_BYTES,
   getDownloadsList,
-  readDownloadContent,
+  openDownloadContent,
   sanitizeFilename,
 } from './lib/downloads.js';
 import { extractPageImages } from './lib/images.js';
 import { extractDeterministic, validateSchema as validateExtractSchema } from './lib/extract.js';
 import {
-  ensureTracesDir, resolveTracePath, tracePathFor, makeTraceFilename,
-  listUserTraces, statTrace, deleteTrace, sweepOldTraces,
+  resolveTracePath, tracePathFor, makeTraceFilename,
+  listUserTraces, statTrace, deleteTrace, saveTrace, sweepOldTraces,
 } from './lib/tracing.js';
 
 import {
@@ -45,18 +49,25 @@ import {
 } from './lib/metrics.js';
 import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
-import { coalesceInflight } from './lib/inflight.js';
+import { cancelInflight, cancelSessionCreations, coalesceInflight, withTimeout } from './lib/inflight.js';
+import { createUserConcurrency } from './lib/user-concurrency.js';
 import { normalizedAccessibleName } from './lib/aria-annotate.js';
+import { getFrameRevision, isSameUniqueRef, refLocator } from './lib/ref-locator.js';
+import { actionablesForRefs } from './lib/actionables.js';
 import { captureAriaSnapshot, emptyAriaCapture } from './lib/aria-snapshot.js';
 import { selectOption } from './lib/select-option.js';
+import { typeIntoPage, TypeTimeoutError, typeValidationError } from './lib/type-interaction.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
+import { activateButton, activationError } from './lib/keyboard-activation.js';
 import { waitForClickReadiness } from './lib/click-readiness.js';
+import { MAX_PAGE_WAIT_TIMEOUT_MS, SELECTOR_WAIT_STATES, navigatePage, waitForPageReady } from './lib/page-readiness.js';
+import { clickFailure, createClickObserver, dispatchLocatorClick, recordClickPopup } from './lib/click-outcome.js';
 import { normalizeBrowserKey } from './lib/browser-key.js';
 import { createPageWithSessionRecovery } from './lib/new-page-recovery.js';
 import { resolveUploadPaths } from './lib/upload-paths.js';
 import { runTrustedDrag, trustedDragTimeoutMs, validateTrustedDragRequest } from './lib/trusted-drag.js';
 import { parseWheelParams, resolveViewportCenter } from './lib/interaction-params.js';
-import { acquirePageLease, hasActivePageLeases, isPageLeased, releasePageLease, setLeasedPage } from './lib/page-lease.js';
+import { acquirePageLease, hasActivePageLeases, isPageLeased, releasePageLease, reservePageSlot, setLeasedPage } from './lib/page-lease.js';
 import { createReporter, createTabHealthTracker, collectResourceSnapshot, classifyProxyError, browserProcessTreeRssMb, browserProcessNameRssMb } from './lib/reporter.js';
 import { mountDocs } from './lib/openapi.js';
 import { initSentry, captureException as sentryCaptureException, setupExpressErrorHandler as setupSentryErrorHandler, flush as sentryFlush } from './lib/sentry.js';
@@ -97,22 +108,7 @@ function _browserPid() {
 function _resourceOpts() {
   return { sessionCount: sessions.size, tabCount: _countTabs(), browserPid: _browserPid() };
 }
-reporter.startWatchdog(30_000, () => {
-  const summary = [];
-  for (const [sid, session] of sessions) {
-    const tabUrls = [];
-    for (const group of session.tabGroups.values()) {
-      for (const tab of group.values()) {
-        try {
-          const url = tab.page?.url?.() || 'unknown';
-          tabUrls.push(url);
-        } catch { tabUrls.push('error'); }
-      }
-    }
-    if (tabUrls.length > 0) summary.push({ session: sid, tabs: tabUrls.length, urls: tabUrls });
-  }
-  return { resourceOpts: _resourceOpts(), sessions: summary.length, summary };
-});
+reporter.startWatchdog(30_000, () => ({ resourceOpts: _resourceOpts() }));
 
 // --- Plugin event bus ---
 const pluginEvents = createPluginEvents();
@@ -134,7 +130,7 @@ function log(level, msg, fields = {}) {
     ts: new Date().toISOString(),
     level,
     msg,
-    ...fields,
+    ...diagnosticFields(fields),
   };
   const line = JSON.stringify(entry);
   if (level === 'error') {
@@ -159,24 +155,21 @@ app.use((req, res, next) => {
   req.reqId = reqId;
   req.startTime = Date.now();
 
-  const userId = req.body?.userId || req.query?.userId || '-';
-  if (req.path !== '/health') {
-    log('info', 'req', { reqId, method: req.method, path: req.path, userId });
-  }
-
-  const action = actionFromReq(req);
-  reporter.trackRoute(`${req.method} ${req.route?.path || '[unmatched]'}`);
-  const done = requestDuration.startTimer({ action });
+  const done = requestDuration.startTimer();
 
   const origEnd = res.end.bind(res);
   res.end = function (...args) {
     const ms = Date.now() - req.startTime;
     const isErrorStatus = res.statusCode >= 400;
+    const diagnostic = diagnosticRequest(req);
+    const action = req.route ? actionFromReq(req) : 'unmatched';
     requestsTotal.labels(action, isErrorStatus ? 'error' : 'success').inc();
-    done();
+    done({ action });
 
     if (req.path !== '/health') {
-      log('info', 'res', { reqId, status: res.statusCode, ms });
+      reporter.trackRoute(`${diagnostic.method} ${diagnostic.route}`);
+      const userId = req.body?.userId ?? req.query?.userId ?? req.params?.userId;
+      log('info', 'res', { ...diagnostic, userId, status: res.statusCode, ms });
     }
 
     return origEnd(...args);
@@ -243,34 +236,8 @@ function invalidSelectorError(message) {
   return Object.assign(new Error(message), { code: 'invalid_selector', statusCode: 400 });
 }
 
-const NON_FILLABLE_INPUT_TYPES = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']);
-
-async function assertLocatorFillable(locator) {
-  const info = await locator.evaluate((el) => {
-    const tagName = el.tagName?.toLowerCase?.() || '';
-    const type = tagName === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
-    const role = el.getAttribute?.('role') || '';
-    const contentEditable = el.isContentEditable;
-    return { tagName, type, role, contentEditable };
-  });
-  if (info.contentEditable || info.tagName === 'textarea') return;
-  if (info.tagName === 'input' && !NON_FILLABLE_INPUT_TYPES.has(info.type)) return;
-  if (info.role === 'textbox' || info.role === 'searchbox') return;
-  const target = info.type ? `${info.tagName}[type=${info.type}]` : (info.role ? `${info.tagName}[role=${info.role}]` : info.tagName || 'element');
-  throw Object.assign(new Error(`Element ${target} is not fillable. Use click for buttons and other controls.`), {
-    code: 'element_not_actionable',
-    statusCode: 422,
-  });
-}
-
-async function fillLocator(locator, text) {
-  await assertLocatorFillable(locator);
-  await locator.fill(text, { timeout: 10000 });
-}
-
 function safeError(err) {
   if (CONFIG.nodeEnv === 'production') {
-    log('error', 'internal error', { error: err.message, stack: err.stack });
     return 'Internal server error';
   }
   return err.message;
@@ -289,16 +256,7 @@ function sendError(res, err, extraFields = {}) {
   if (recovery) body.recovery = recovery;
   if (err instanceof StaleRefsError) body.ref = err.ref;
   if (status >= 500 && !err.statusCode && !recovery) {
-    const req = res.req;
-    const userId = req?.query?.userId || req?.body?.userId;
-    sentryCaptureException(err, {
-      path: req?.originalUrl,
-      route: req?.route?.path,
-      method: req?.method,
-      action: req ? actionFromReq(req) : undefined,
-      userIdHash: hashIdentifier(userId),
-      reqId: req?.reqId,
-    });
+    sentryCaptureException(err, diagnosticRequest(res.req));
   }
   res.status(status).json(body);
 }
@@ -755,15 +713,6 @@ async function withTabLock(tabId, operation, timeoutMs = HANDLER_TIMEOUT_MS, onT
   }
 }
 
-function withTimeout(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
-    )
-  ]);
-}
-
 function requestTimeoutMs(baseMs = HANDLER_TIMEOUT_MS) {
   return proxyPool?.canRotateSessions ? Math.max(baseMs, 180000) : baseMs;
 }
@@ -827,54 +776,29 @@ function memoryCapResponse(res, mem) {
   });
 }
 
-const userConcurrency = new Map();
+const runUserOperation = createUserConcurrency({ limit: MAX_CONCURRENT_PER_USER });
 
 async function withUserLimit(userId, operation) {
-  const key = normalizeUserId(userId);
-  let state = userConcurrency.get(key);
-  if (!state) {
-    state = { active: 0, queue: [] };
-    userConcurrency.set(key, state);
-  }
-  if (state.active >= MAX_CONCURRENT_PER_USER) {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('User concurrency limit reached, try again')), 30000);
-      state.queue.push(() => { clearTimeout(timer); resolve(); });
-    });
-  }
-  state.active++;
-  healthState.activeOps++;
-  try {
-    const result = await operation();
-    healthState.lastSuccessfulNav = Date.now();
-    return result;
-  } finally {
-    healthState.activeOps--;
-    state.active--;
-    if (state.queue.length > 0) {
-      const next = state.queue.shift();
-      next();
+  return runUserOperation(normalizeUserId(userId), async () => {
+    healthState.activeOps++;
+    try {
+      const result = await operation();
+      healthState.lastSuccessfulNav = Date.now();
+      return result;
+    } finally {
+      healthState.activeOps--;
     }
-    if (state.active === 0 && state.queue.length === 0) {
-      userConcurrency.delete(key);
-    }
-  }
+  });
 }
 
 async function safePageClose(page) {
   if (!page || page.isClosed()) return;
   try {
-    await Promise.race([
-      page.close({ runBeforeUnload: false }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('page close timed out')), PAGE_CLOSE_TIMEOUT_MS)),
-    ]);
+    await withTimeout(page.close({ runBeforeUnload: false }), PAGE_CLOSE_TIMEOUT_MS, 'page close');
   } catch (e) {
     log('warn', 'page close timed out or failed, force-closing', { error: e.message });
     try {
-      await Promise.race([
-        page.close({ runBeforeUnload: false }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('page force-close timed out')), PAGE_FORCE_CLOSE_TIMEOUT_MS)),
-      ]);
+      await withTimeout(page.close({ runBeforeUnload: false }), PAGE_FORCE_CLOSE_TIMEOUT_MS, 'page force-close');
     } catch (_) {}
     page.removeAllListeners();
   }
@@ -905,6 +829,7 @@ if (proxyPool) {
 const BROWSER_IDLE_TIMEOUT_MS = CONFIG.browserIdleTimeoutMs;
 let browserIdleTimer = null;
 let browserLaunchPromise = null;
+let browserLaunchController = null;
 let browserWarmRetryTimer = null;
 
 // Tracks why the browser was last stopped. Intentional reasons (idle_shutdown, admin_stop)
@@ -952,7 +877,7 @@ function camoufoxInstallRemediation() {
 }
 
 function scheduleBrowserWarmRetry(delayMs = 5000) {
-  if (browserWarmRetryTimer || browser || browserLaunchPromise) return;
+  if (browserWarmRetryTimer || browser || browserLaunchPromise || INTENTIONAL_STOP_REASONS.has(_lastBrowserStopReason)) return;
   browserWarmRetryTimer = setTimeout(async () => {
     browserWarmRetryTimer = null;
     try {
@@ -1151,6 +1076,12 @@ async function closeBrowserFully(reason) {
 }
 
 async function _closeBrowserFullyImpl(reason) {
+  browserLaunchController?.abort(new Error(`Browser launch cancelled: ${reason}`));
+  if (INTENTIONAL_STOP_REASONS.has(reason) || reason.startsWith('shutdown:')) {
+    clearTimeout(browserWarmRetryTimer);
+    browserWarmRetryTimer = null;
+    _lastBrowserStopReason = reason;
+  }
   const b = browser;
   if (!b) return;
   clearBrowserIdleTimer();
@@ -1313,13 +1244,14 @@ async function buildLaunchOptionsWithGeoipFallback(baseOptions, attemptMeta) {
   }
 }
 
-async function launchBrowserInstance() {
+async function launchBrowserInstance(signal) {
   const hostOS = getHostOS();
   const maxAttempts = proxyPool?.launchRetries ?? 1;
   let lastError = null;
   const externalCamoufox = getExternalCamoufoxLaunch();
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    signal.throwIfAborted();
     const launchProxy = proxyPool
       ? proxyPool.getLaunchProxy(proxyPool.canRotateSessions ? `browser-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}` : undefined)
       : null;
@@ -1354,6 +1286,7 @@ async function launchBrowserInstance() {
     });
 
     try {
+      signal.throwIfAborted();
       if (CONFIG.disableDefaultAddons) {
         log('info', 'excluding default UBO addon from launch', {
           excludeAddons: ['UBO'],
@@ -1387,7 +1320,9 @@ async function launchBrowserInstance() {
       options.handleSIGHUP = false;
       await pluginEvents.emitAsync('browser:launching', { options });
 
+      signal.throwIfAborted();
       candidateBrowser = await firefox.launch(options);
+      signal.throwIfAborted();
 
       // Browser startup must remain site-agnostic. Google-specific blocking is
       // handled by the Google navigation/snapshot rotation paths below; gating
@@ -1432,6 +1367,7 @@ async function launchBrowserInstance() {
       });
       await candidateBrowser?.close().catch(() => {});
       if (localVirtualDisplay) localVirtualDisplay.kill();
+      signal.throwIfAborted();
     }
   }
 
@@ -1444,20 +1380,32 @@ async function ensureBrowser() {
     await _browserClosePromise;
   }
   if (browser && !browser.isConnected()) {
+    const disconnectedBrowser = browser;
     failuresTotal.labels('browser_disconnected', 'internal').inc();
     log('warn', 'browser disconnected, clearing dead sessions and relaunching', {
       deadSessions: sessions.size,
     });
     await closeAllSessions('browser_disconnected', { clearDownloads: true, clearLocks: true });
-    await closeBrowserFully('browser_disconnected');
+    if (browser === disconnectedBrowser) await closeBrowserFully('browser_disconnected');
+    else if (_browserClosePromise) await _browserClosePromise;
   }
   if (browser) return browser;
   if (browserLaunchPromise) return browserLaunchPromise;
   const launchTimeoutMs = proxyPool?.launchTimeoutMs ?? 60000;
-  browserLaunchPromise = Promise.race([
-    launchBrowserInstance(),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`Browser launch timeout (${Math.round(launchTimeoutMs / 1000)}s)`)), launchTimeoutMs)),
-  ]).finally(() => { browserLaunchPromise = null; });
+  const launchTimeout = new Error(`Browser launch timeout (${Math.round(launchTimeoutMs / 1000)}s)`);
+  const controller = new AbortController();
+  browserLaunchController = controller;
+  const launch = launchBrowserInstance(controller.signal).finally(() => {
+    browserLaunchController = null;
+    browserLaunchPromise = null;
+    if (controller.signal.reason === launchTimeout) scheduleBrowserWarmRetry();
+  });
+  // Callers get a deadline even if Playwright is still unwinding the launch.
+  // Keep the attempt single-flight until it no longer owns any resources.
+  browserLaunchPromise = withTimeout(launch, launchTimeoutMs, 'Browser launch', () => {
+    controller.abort(launchTimeout);
+    return launchTimeout;
+  });
   return browserLaunchPromise;
 }
 
@@ -1468,6 +1416,26 @@ function normalizeUserId(userId) {
 
 const sessionCreations = new Map();
 const sessionTeardowns = new Map();
+const sessionReservations = new Set();
+let closingAllSessions = 0;
+
+function sessionCreationCancelled() {
+  return Object.assign(new Error('Session creation cancelled. Retry to get a fresh session.'), {
+    statusCode: 503,
+    code: 'session_expired',
+  });
+}
+
+function reserveSession(key) {
+  const occupied = new Set([...sessions.keys(), ...sessionTeardowns.keys(), ...sessionReservations]);
+  if (occupied.size >= MAX_SESSIONS) {
+    throw Object.assign(new Error('Maximum concurrent sessions reached'), {
+      statusCode: 503,
+      code: 'admission_rejected',
+    });
+  }
+  sessionReservations.add(key);
+}
 
 function clearSessionLocks(session) {
   if (!session?.tabGroups) return;
@@ -1528,8 +1496,8 @@ async function closeSessionImpl(userId, session, {
   await pluginEvents.emitAsync('session:destroying', { userId: key, reason });
   if (session.tracePath) {
     try {
-      await session.context.tracing.stop({ path: session.tracePath });
-      log('info', 'tracing saved', { userId: key, path: session.tracePath });
+      await saveTrace(session.tracePath, path => session.context.tracing.stop({ path }));
+      log('info', 'tracing saved', { userId: key });
     } catch (err) {
       log('warn', 'tracing.stop failed', { userId: key, error: err.message });
     }
@@ -1540,27 +1508,33 @@ async function closeSessionImpl(userId, session, {
   // teardown for a user, every future request for that user would block behind
   // it. On timeout we abandon the close (the context is being discarded anyway)
   // and let teardown finish so a fresh session can be built.
-  await withTimeout(session.context.close(), CONTEXT_CLOSE_TIMEOUT_MS, 'context close')
-    .catch((err) => { log('warn', 'context close did not settle', { userId: key, error: err.message }); });
-  sessions.delete(key);
+  await closeContext(session.context, key);
+  if (sessions.get(key) === session) sessions.delete(key);
   await pluginEvents.emitAsync('session:destroyed', { userId: key, reason });
 
   refreshActiveTabsGauge();
 }
 
+async function closeContext(context, userId) {
+  await withTimeout(context.close(), CONTEXT_CLOSE_TIMEOUT_MS, 'context close')
+    .catch((err) => { log('warn', 'context close did not settle', { userId, error: err.message }); });
+}
+
 async function closeAllSessions(reason, { clearDownloads = true, clearLocks = true } = {}) {
-  const openSessions = Array.from(sessions.entries());
-  for (const [userId, session] of openSessions) {
-    await closeSession(userId, session, { reason, clearDownloads, clearLocks });
+  closingAllSessions++;
+  try {
+    cancelSessionCreations(sessionCreations, reason, sessionCreationCancelled);
+    for (const [userId, session] of Array.from(sessions.entries())) {
+      await closeSession(userId, session, { reason, clearDownloads, clearLocks });
+    }
+  } finally {
+    closingAllSessions--;
   }
 }
 
 async function getSession(userId, { trace = false } = {}) {
   const key = normalizeUserId(userId);
-  // If a teardown for this user is in flight, wait for it so we never hand back
-  // or rebuild on top of a session that is mid-close.
-  const pendingTeardown = sessionTeardowns.get(key);
-  if (pendingTeardown) await pendingTeardown.promise.catch(() => {});
+  if (closingAllSessions) throw sessionCreationCancelled();
   let session = sessions.get(key);
   
   // Check if existing session's context is still alive
@@ -1574,26 +1548,22 @@ async function getSession(userId, { trace = false } = {}) {
         session.context.pages();
       } catch (err) {
         log('warn', 'session context dead, recreating', { userId: key, error: err.message });
-        await closeSession(key, session, { reason: 'dead_context', clearDownloads: true, clearLocks: true });
+        closeSession(key, session, { reason: 'dead_context', clearDownloads: true, clearLocks: true }).catch(() => {});
         session = null;
       }
     }
   }
   
   if (!session) {
-    session = await coalesceInflight(sessionCreations, key, async () => {
-      // A teardown may have started between the check above and here; wait it
-      // out and reuse a live replacement if one appeared.
+    session = await coalesceInflight(sessionCreations, key, async (signal) => {
+      // Register the creation before waiting on teardown so deletion can also
+      // invalidate requests queued behind the previous context's close.
       const inflightTeardown = sessionTeardowns.get(key);
       if (inflightTeardown) await inflightTeardown.promise.catch(() => {});
+      signal.throwIfAborted();
+      if (closingAllSessions) throw sessionCreationCancelled();
       const replacement = sessions.get(key);
       if (replacement && !replacement._closing) return replacement;
-      if (sessions.size >= MAX_SESSIONS) {
-        throw Object.assign(
-          new Error('Maximum concurrent sessions reached'),
-          { statusCode: 503, code: 'admission_rejected' }
-        );
-      }
       // Memory admission control (Fly.io only) — reject new sessions when
       // system memory is critically low. 503 tells Fly Proxy to try another machine.
       if (FLY_MACHINE_ID) {
@@ -1611,60 +1581,87 @@ async function getSession(userId, { trace = false } = {}) {
           );
         }
       }
-      const b = await ensureBrowser();
-      const contextOptions = {
-        viewport: null,
-        ...contextIdentityOptions({
-          hasProxy: !!proxyPool,
-          directIdentity: CONFIG.directIdentity,
-        }),
-      };
-      let sessionProxy = null;
-      if (proxyPool?.canRotateSessions) {
-        sessionProxy = proxyPool.getNext(`ctx-${key}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`);
-        contextOptions.proxy = normalizePlaywrightProxy(sessionProxy);
-        log('info', 'session proxy assigned', { userId: key, sessionId: sessionProxy.sessionId });
-      } else if (proxyPool) {
-        sessionProxy = proxyPool.getNext();
-        contextOptions.proxy = normalizePlaywrightProxy(sessionProxy);
-        log('info', 'session proxy assigned', { userId: key, proxy: sessionProxy.server });
+      reserveSession(key);
+      try {
+        return await buildSession(key, trace, signal);
+      } finally {
+        sessionReservations.delete(key);
       }
-      await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
-      const context = await b.newContext(contextOptions);
-
-      let tracePath = null;
-      if (trace) {
-        const traceDir = ensureTracesDir(CONFIG.tracesDir, key);
-        tracePath = tracePathFor(CONFIG.tracesDir, key, makeTraceFilename());
-        try {
-          await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
-          log('info', 'tracing enabled for session', { userId: key, traceDir, tracePath });
-        } catch (err) {
-          log('warn', 'tracing.start failed; session will not be traced', { userId: key, error: err.message });
-          tracePath = null;
-        }
-      }
-
-      const created = { context, tabGroups: new Map(), pageLeases: new Set(), lastAccess: Date.now(), proxySessionId: sessionProxy?.sessionId || null, tracePath };
-      sessions.set(key, created);
-      await pluginEvents.emitAsync('session:created', { userId: key, context });
-      log('info', 'session created', {
-        userId: key,
-        proxyMode: proxyPool?.mode || null,
-        proxyServer: sessionProxy?.server || browserLaunchProxy?.server || null,
-        proxySession: sessionProxy?.sessionId || browserLaunchProxy?.sessionId || null,
-      });
-      return created;
     });
   }
   session.lastAccess = Date.now();
   return session;
 }
 
-async function createLeasedPage(session) {
-  const lease = acquirePageLease(session);
+async function buildSession(key, trace, signal) {
+  const b = await ensureBrowser();
+  const assertCurrent = () => {
+    signal.throwIfAborted();
+    if (browser !== b || !b.isConnected()) throw sessionCreationCancelled();
+  };
+  assertCurrent();
+  const contextOptions = {
+    viewport: null,
+    ...contextIdentityOptions({
+      hasProxy: !!proxyPool,
+      directIdentity: CONFIG.directIdentity,
+    }),
+  };
+  let sessionProxy = null;
+  if (proxyPool?.canRotateSessions) {
+    sessionProxy = proxyPool.getNext(`ctx-${key}-${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`);
+    contextOptions.proxy = normalizePlaywrightProxy(sessionProxy);
+    log('info', 'session proxy assigned', { userId: key, sessionId: sessionProxy.sessionId });
+  } else if (proxyPool) {
+    sessionProxy = proxyPool.getNext();
+    contextOptions.proxy = normalizePlaywrightProxy(sessionProxy);
+    log('info', 'session proxy assigned', { userId: key, proxy: sessionProxy.server });
+  }
+  await pluginEvents.emitAsync('session:creating', { userId: key, contextOptions });
+  assertCurrent();
+  const context = await b.newContext(contextOptions);
+  let published = false;
+  try {
+    assertCurrent();
+    let tracePath = null;
+    if (trace) {
+      tracePath = tracePathFor(CONFIG.tracesDir, key, makeTraceFilename());
+      try {
+        await context.tracing.start({ screenshots: true, snapshots: true, sources: false });
+        log('info', 'tracing enabled for session', { userId: key });
+      } catch (err) {
+        log('warn', 'tracing.start failed; session will not be traced', { userId: key, error: err.message });
+        tracePath = null;
+      }
+    }
+
+    assertCurrent();
+    const created = { context, tabGroups: new Map(), pageLeases: new Set(), lastAccess: Date.now(), proxySessionId: sessionProxy?.sessionId || null, tracePath };
+    sessions.set(key, created);
+    published = true;
+    await pluginEvents.emitAsync('session:created', { userId: key, context });
+    assertCurrent();
+    if (created._closing) throw sessionCreationCancelled();
+    log('info', 'session created', {
+      userId: key,
+      proxyMode: proxyPool?.mode || null,
+      proxyServer: sessionProxy?.server || browserLaunchProxy?.server || null,
+      proxySession: sessionProxy?.sessionId || browserLaunchProxy?.sessionId || null,
+    });
+    return created;
+  } finally {
+    if (!published) await closeContext(context, key);
+  }
+}
+
+async function createLeasedPage(session, reservePage = acquirePageLease) {
+  const lease = await reservePage(session);
   try {
     const page = setLeasedPage(lease, await session.context.newPage());
+    if (session._closing) {
+      await safePageClose(page);
+      throw sessionCreationCancelled();
+    }
     return { page, lease };
   } catch (err) {
     releasePageLease(session, lease);
@@ -1680,9 +1677,9 @@ async function closeLeasedPage(session, page, lease) {
   }
 }
 
-async function createPageWithRecoveryForUser(userId, session, { trace = false } = {}) {
+async function createPageWithRecoveryForUser(userId, session, { trace = false, reservePage } = {}) {
   const key = normalizeUserId(userId);
-  return createPageWithSessionRecovery({
+  const created = await createPageWithSessionRecovery({
     userId: key,
     session,
     trace,
@@ -1693,8 +1690,14 @@ async function createPageWithRecoveryForUser(userId, session, { trace = false } 
     currentSession: () => sessions.get(key),
     destroySession,
     getSession,
+    reservePage,
     log,
   });
+  if (created.session._closing) {
+    await closeLeasedPage(created.session, created.page, created.lease);
+    throw sessionCreationCancelled();
+  }
+  return created;
 }
 
 function getTabGroup(session, listItemId) {
@@ -1738,9 +1741,8 @@ function handleRouteError(err, req, res, extraFields = {}) {
     foundForContext = session && findTab(session, tabId);
   }
   const pageUrl = safePageUrl(foundForContext?.tabState?.page);
-  const sentryContext = {
+  const eventContext = {
     route: req.route?.path,
-    path: req.originalUrl,
     method: req.method,
     action,
     reqId: req.reqId,
@@ -1757,7 +1759,7 @@ function handleRouteError(err, req, res, extraFields = {}) {
     tabHealth: foundForContext?.tabState?.healthTracker?.snapshot?.(),
   };
   if (tabId) {
-    pluginEvents.emit('tab:error', { userId, tabId, error: err, ...sentryContext });
+    pluginEvents.emit('tab:error', { userId, tabId, error: err, ...eventContext });
   }
   if (isPageCrashedError(err)) {
     if (foundForContext) destroyTab(sessions.get(normalizeUserId(userId)), tabId, 'page_crashed', userId);
@@ -1896,7 +1898,7 @@ function handleRouteError(err, req, res, extraFields = {}) {
       if (ts.consecutiveFailures === 3) {
         const _proxyErr = classifyProxyError(err?.message);
         reporter.reportHang(action, req.startTime ? Date.now() - req.startTime : 0, {
-          error: err,
+          error: { message: failureType },
           healthSnapshot: ts.healthTracker ? ts.healthTracker.snapshot() : undefined,
           healthTracker: ts.healthTracker || null,
           resourceOpts: _resourceOpts(),
@@ -1931,6 +1933,7 @@ function destroyTab(session, tabId, reason, userId) {
     if (group.has(tabId)) {
       const tabState = group.get(tabId);
       log('warn', 'destroying stuck tab', { tabId, listItemId, toolCalls: tabState.toolCalls, reason: reason || 'unknown' });
+      void clearTabDownloads(tabState);
       safePageClose(tabState.page);
       group.delete(tabId);
       if (group.size === 0) session.tabGroups.delete(listItemId);
@@ -1949,8 +1952,8 @@ async function destroyTimedOutTab(session, tabId, reason, userId) {
   const { tabState, group, listItemId } = found;
   log('warn', 'destroying timed-out tab', { tabId, listItemId, toolCalls: tabState.toolCalls, reason });
   try {
-    await safePageClose(tabState.page);
     await clearTabDownloads(tabState);
+    await safePageClose(tabState.page);
   } catch (err) {
     log('warn', 'timed-out tab cleanup failed', { tabId, error: err.message });
   } finally {
@@ -1976,6 +1979,7 @@ async function recycleOldestTab(session, reqId, userId, sessionKey) {
   const group = session.tabGroups.get(sessionKey);
   if (!group) return null;
   for (const [tid, ts] of group) {
+    if (ts.recycling) continue;
     if (!oldestTab || ts.toolCalls < oldestTab.toolCalls) {
       oldestTab = ts;
       oldestGroup = group;
@@ -1985,6 +1989,8 @@ async function recycleOldestTab(session, reqId, userId, sessionKey) {
   }
   if (!oldestTab) return null;
 
+  oldestTab.recycling = true;
+  await clearTabDownloads(oldestTab);
   await safePageClose(oldestTab.page);
   oldestGroup.delete(oldestTabId);
   dropEmptyTabGroup(session, oldestGroupKey, oldestGroup);
@@ -1997,8 +2003,21 @@ async function recycleOldestTab(session, reqId, userId, sessionKey) {
   return { recycledTabId: oldestTabId, recycledFromGroup: oldestGroupKey };
 }
 
+function tabPageReservation(reqId, userId, sessionKey) {
+  return (session) => reservePageSlot(session, {
+    sessions: () => new Set([...sessions.values(), ...Array.from(sessionTeardowns.values(), ({ session }) => session)]),
+    perSessionLimit: MAX_TABS_PER_SESSION,
+    globalLimit: MAX_TABS_GLOBAL,
+    recycle: () => recycleOldestTab(session, reqId, userId, sessionKey),
+    assertOpen: () => {
+      if (session._closing) throw sessionCreationCancelled();
+    },
+  });
+}
+
 async function destroySession(userId, { reason = 'destroy_session' } = {}) {
   const key = normalizeUserId(userId);
+  cancelInflight(sessionCreations, key, sessionCreationCancelled());
   const session = sessions.get(key);
   if (!session) return false;
   log('warn', 'destroying session', { userId: key, reason });
@@ -2096,6 +2115,7 @@ function createTabState(page) {
     failureJournal: [],
     healthTracker,
     lastSnapshot: null,
+    lastSnapshotView: null,
     lastStructure: null,
     lastRequestedUrl: null,
     lastNavigationHttpStatus: null,
@@ -2109,7 +2129,10 @@ function createTabState(page) {
   page?.on?.('crash', () => { tabState.crashed = true; });
   // A page that closes itself (popup window.close(), site-initiated close)
   // deregisters its own tab so GET /tabs stops advertising a dead tabId.
-  page?.on?.('close', () => { deregisterClosedTab(tabState, page); });
+  page?.on?.('close', () => {
+    if (tabState.page === page) void clearTabDownloads(tabState);
+    deregisterClosedTab(tabState, page);
+  });
   attachNavigationResponseTracker(tabState);
   return tabState;
 }
@@ -2162,13 +2185,18 @@ function attachPopupHandler(page, userId, sessionKey) {
   page.on('popup', (popupPage) => {
     const key = normalizeUserId(userId);
     const currentSession = sessions.get(key);
-    if (!currentSession || currentSession._closing) return;
+    if (!currentSession || currentSession._closing || currentSession.context !== page.context()) return;
+    if (popupPage.isClosed()) {
+      recordClickPopup(page, null);
+      return;
+    }
 
     const popupTabId = fly.makeTabId();
     const popupTabState = createTabState(popupPage);
     attachDownloadListener(popupTabState, popupTabId, log, pluginEvents, key);
     const popupGroup = getTabGroup(currentSession, sessionKey || '__popups__');
     popupGroup.set(popupTabId, popupTabState);
+    recordClickPopup(page, { tabId: popupTabId, state: popupTabState });
     currentSession.lastAccess = Date.now();
     refreshActiveTabsGauge();
     log('info', 'popup registered as managed tab', { userId: key, tabId: popupTabId, url: safePageUrl(popupPage) });
@@ -2180,6 +2208,14 @@ function attachPopupHandler(page, userId, sessionKey) {
     // Recursively handle popups from the popup
     attachPopupHandler(popupPage, userId, sessionKey);
   });
+}
+
+function observeTabClick(session, tabState) {
+  return createClickObserver(
+    tabState,
+    ({ tabId, state }) => !session._closing && findTab(session, tabId)?.tabState === state,
+    () => isEvaluating(tabState, Date.now()),
+  );
 }
 
 function pressureHash(value) {
@@ -2412,98 +2448,6 @@ async function withPageLoadDuration(action, fn) {
   }
 }
 
-async function navigatePage(page, url, { timeout = 30000 } = {}) {
-  const response = await page.goto(url, { waitUntil: 'commit', timeout });
-  const contentType = response?.headers()?.['content-type']?.toLowerCase() || '';
-  if (!contentType.startsWith('image/')) {
-    await page.waitForLoadState('domcontentloaded', { timeout });
-  }
-  return response;
-}
-
-
-
-async function waitForPageReady(page, options = {}) {
-  const {
-    timeout = 10000,
-    waitForNetwork = true,
-    waitForHydration = true,
-    settleMs = 200,
-    hydrationPollMs = 250,
-    hydrationTimeoutMs = Math.min(timeout, 10000),
-    dismissConsent = false,
-  } = options;
-  
-  try {
-    await page.waitForLoadState('domcontentloaded', { timeout });
-    
-    if (waitForNetwork) {
-      await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {
-        log('warn', 'networkidle timeout, continuing');
-      });
-    }
-    
-    if (waitForHydration) {
-      const maxIterations = Math.max(1, Math.floor(hydrationTimeoutMs / hydrationPollMs));
-      await page.evaluate(async ({ maxIterations, hydrationPollMs }) => {
-        for (let i = 0; i < maxIterations; i++) {
-          const entries = performance.getEntriesByType('resource');
-          const recentEntries = entries.slice(-5);
-          const netQuiet = recentEntries.every(e => (performance.now() - e.responseEnd) > 400);
-          
-          if (document.readyState === 'complete' && netQuiet) {
-            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-            break;
-          }
-          await new Promise(r => setTimeout(r, hydrationPollMs));
-        }
-      }, { maxIterations, hydrationPollMs }).catch(() => {
-        log('warn', 'hydration wait failed, continuing');
-      });
-    }
-    
-    if (settleMs > 0) {
-      await page.waitForTimeout(settleMs);
-    }
-    
-    if (dismissConsent) {
-      await dismissConsentDialogs(page);
-    }
-    
-    return true;
-  } catch (err) {
-    log('warn', 'page ready failed', { error: err.message });
-    return false;
-  }
-}
-
-async function dismissConsentDialogs(page) {
-  // Restrict this opt-in behavior to consent-manager controls. Broad dialog,
-  // modal, and aria-label selectors can close application UI unrelated to consent.
-  const dismissSelectors = [
-    '#onetrust-banner-sdk #onetrust-accept-btn-handler',
-    '#onetrust-banner-sdk #onetrust-reject-all-handler',
-    '#onetrust-banner-sdk #onetrust-close-btn-container button',
-    '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
-    '#CybotCookiebotDialogBodyButtonDecline',
-    '#qc-cmp2-ui button[mode="primary"]',
-  ];
-  
-  for (const selector of dismissSelectors) {
-    try {
-      const button = page.locator(selector).first();
-      if (await button.isVisible({ timeout: 100 })) {
-        await button.click({ timeout: 1000 }).catch(() => {});
-        log('info', 'dismissed consent dialog', { selector });
-        await page.waitForTimeout(300); // Brief pause after dismiss
-        break; // Only dismiss one dialog per page load
-      }
-    } catch (e) {
-      // Selector not found or not clickable, continue
-    }
-  }
-}
-
 // --- Google SERP detection ---
 function isGoogleSerp(url) {
   try {
@@ -2552,6 +2496,8 @@ async function extractGoogleSerp(page) {
     }
   }
   
+  const mainFrame = page.mainFrame?.();
+  const frameRevision = getFrameRevision(page, mainFrame);
   const extracted = await page.evaluate(() => {
     const snapshot = [];
     const elements = [];
@@ -2651,12 +2597,13 @@ async function extractGoogleSerp(page) {
     return { snapshot: snapshot.join('\n'), elements };
   });
   
+  if (page.isClosed() || getFrameRevision(page, mainFrame) !== frameRevision) return { refs, snapshot: '' };
   const seenCounts = new Map();
   for (const el of extracted.elements) {
     const key = `${el.role}:${el.name}`;
     const nth = seenCounts.get(key) || 0;
     seenCounts.set(key, nth + 1);
-    refs.set(el.id, { role: el.role, name: el.name, nth });
+    refs.set(el.id, { role: el.role, name: el.name, nth, frameRevision });
   }
   
   log('info', 'extractGoogleSerp', { elapsed: Date.now() - start, refs: refs.size });
@@ -2674,15 +2621,19 @@ async function captureTabSnapshot(page, options = {}) {
 
 // A read can straddle a navigation (for example immediately after Enter).
 // Retry once within the original budget. Never retry across URLs for a click.
-async function readPageSnapshot(page, options = {}) {
+async function readPageSnapshot(page, { includeStructure, ...options }) {
   const deadline = Date.now() + BUILDREFS_TIMEOUT_MS;
   for (let attempt = 0; attempt < 2 && !page.isClosed(); attempt++) {
     const url = page.url();
+    const revision = getPageRevision(page);
     const timeoutMs = deadline - Date.now();
     if (timeoutMs < 2000) break;
     const { refs, snapshot } = await captureTabSnapshot(page, { ...options, timeoutMs });
-    const structure = snapshot ? attachStructureRefs(await extractPageStructure(page), refs) : null;
-    if (!page.isClosed() && page.url() === url) return { url, refs, snapshot, structure };
+    const structure = snapshot && includeStructure ? await extractPageStructure(page, { refs }) : null;
+    // A child frame can finish navigating after the main DOM is ready.
+    if (!page.isClosed() && page.url() === url && revision === getPageRevision(page)) {
+      return { url, refs, snapshot, structure, revision };
+    }
   }
   return { url: page.url(), ...emptyAriaCapture(), structure: null };
 }
@@ -2702,71 +2653,49 @@ async function getAriaSnapshot(page) {
   return snapshot;
 }
 
-// Precondition check for click-by-ref: rebuild refs, then confirm the target
-// still matches the caller's expected role / accessible name before clicking.
-// Returns null when the target still matches (proceed), or a structured
-// mismatch result (with a fresh annotated snapshot) when it no longer does.
-async function semanticTargetMismatchResult(tabState, ref, expectedRole, expectedAccessibleName) {
-  const { refs, snapshot } = await captureTabSnapshot(tabState.page);
+// Bind guarded clicks to one current element in the original frame/document.
+// A strict lookup also rejects duplicates that were omitted from the snapshot.
+async function guardedClickTarget(tabState, ref, expectedRole, expectedAccessibleName, timeout) {
+  const { page, refs: previousRefs } = tabState;
+  const { refs, snapshot } = await captureTabSnapshot(page);
   tabState.refs = refs;
   const current = refs.get(ref);
   const roleMatches = !expectedRole || current?.role === expectedRole;
   const nameMatches = expectedAccessibleName === undefined
     || normalizedAccessibleName(current?.name) === normalizedAccessibleName(expectedAccessibleName);
-  if (current && roleMatches && nameMatches) return null;
+  if (roleMatches && nameMatches && page === tabState.page && isSameUniqueRef(ref, previousRefs, refs)) {
+    const locator = refLocator(page, current, { strict: true });
+    const target = await locator?.elementHandle({ timeout }).catch(() => null);
+    if (target) {
+      if (page === tabState.page && refLocator(page, current, { strict: true })) return { target };
+      await target.dispose().catch(() => {});
+    }
+  }
 
   tabState.lastSnapshot = snapshot;
   tabState.lastStructure = null;
   return {
-    ok: false,
-    code: 'semantic_target_mismatch',
-    retryable: true,
-    recovery: 'use_returned_snapshot',
-    error: 'The referenced element no longer matches the requested role or accessible name. No click was performed; use the returned snapshot and a current ref.',
-    ref,
-    expected: {
-      ...(expectedRole ? { role: expectedRole } : {}),
-      ...(expectedAccessibleName !== undefined ? { accessibleName: expectedAccessibleName } : {}),
+    mismatch: {
+      ok: false,
+      code: 'semantic_target_mismatch',
+      retryable: true,
+      recovery: 'use_returned_snapshot',
+      error: 'The referenced element changed or could not be uniquely resolved. No click was performed; use the returned snapshot and a current, unambiguous ref.',
+      ref,
+      expected: {
+        ...(expectedRole ? { role: expectedRole } : {}),
+        ...(expectedAccessibleName !== undefined ? { accessibleName: expectedAccessibleName } : {}),
+      },
+      actual: current ? { role: current.role, accessibleName: current.name } : null,
+      url: tabState.page.url(),
+      snapshot: snapshot || '',
+      refsCount: refs.size,
     },
-    actual: current ? { role: current.role, accessibleName: current.name } : null,
-    url: tabState.page.url(),
-    snapshot: snapshot || '',
-    refsCount: refs.size,
   };
 }
 
 function refToLocator(page, ref, refs) {
-  const info = refs.get(ref);
-  if (!info) return null;
-  
-  const { role, name, nth, frameName, frameUrl } = info;
-  
-  // If ref belongs to an iframe, resolve via frame locator
-  if (frameName || frameUrl) {
-    let frame = null;
-    if (frameName) {
-      frame = page.frame({ name: frameName });
-    }
-    if (!frame && frameUrl) {
-      // Try matching by URL (partial match for long URLs)
-      frame = page.frames().find(f => f.url() === frameUrl || f.url().startsWith(frameUrl.slice(0, 80)));
-    }
-    if (frame) {
-      let locator = frame.getByRole(role, { name, exact: true });
-      locator = locator.nth(nth);
-      return locator;
-    }
-    // Frame not found (navigated away?) — fall through to page-level resolution
-    log('warn', 'refToLocator: frame not found for iframe ref', { ref, frameName, frameUrl: frameUrl?.slice(0, 60) });
-  }
-  
-  let locator = page.getByRole(role, { name, exact: true });
-  
-  // Always use .nth() to disambiguate duplicate role+name combinations
-  // This avoids "strict mode violation" when multiple elements match
-  locator = locator.nth(nth);
-  
-  return locator;
+  return refLocator(page, refs.get(ref));
 }
 
 /**
@@ -2804,106 +2733,6 @@ async function getRefAnnotations(page, refs) {
   return annotations;
 }
 
-function actionableName(value) {
-  return String(value || '').replace(/\s+/g, ' ').trim().toLowerCase();
-}
-
-// Candidate discovery for the /actionables route. Returns visible link/button/
-// combobox elements paired with their current refs. This is discovery
-// metadata only -- the selected ref is re-resolved in the interaction route,
-// so this single document pass cannot authorize a stale click.
-async function actionablesForRefs(page, refs, limit, deadline) {
-  const actionableRoles = new Set(['link', 'button', 'combobox']);
-  const refsByRoleAndName = new Map();
-  for (const [ref, info] of refs) {
-    if (info.frameName || info.frameUrl || !actionableRoles.has(info.role)) continue;
-    const key = `${info.role}:${actionableName(info.name)}`;
-    const matches = refsByRoleAndName.get(key) || [];
-    matches.push({ ref, label: info.name });
-    refsByRoleAndName.set(key, matches);
-  }
-
-  const elements = await page.locator('a, button, [role="link"], [role="button"], [role="combobox"]').evaluateAll((nodes) => nodes.map((element) => {
-    const tag = element.tagName.toLowerCase();
-    const explicitRole = element.getAttribute('role')?.toLowerCase();
-    const role = explicitRole === 'link' || explicitRole === 'button' || explicitRole === 'combobox'
-      ? explicitRole
-      : tag === 'a' ? 'link' : tag === 'button' ? 'button' : '';
-    if (!role) return null;
-
-    const rect = element.getBoundingClientRect();
-    const style = window.getComputedStyle(element);
-    const visible = rect.width > 0 && rect.height > 0
-      && rect.bottom > 0 && rect.right > 0
-      && rect.top < window.innerHeight && rect.left < window.innerWidth
-      && style.visibility !== 'hidden' && style.display !== 'none';
-    if (!visible) return null;
-
-    const labelledBy = (element.getAttribute('aria-labelledby') || '').split(/\s+/)
-      .map((id) => document.getElementById(id)?.textContent || '')
-      .join(' ');
-    const label = element.getAttribute('aria-label')
-      || labelledBy
-      || element.innerText
-      || element.getAttribute('title')
-      || element.querySelector('img[alt]')?.getAttribute('alt')
-      || element.textContent
-      || '';
-    const anchor = element instanceof HTMLAnchorElement ? element : null;
-    return {
-      role,
-      label: label.replace(/\s+/g, ' ').trim(),
-      tag,
-      href: anchor?.href || '',
-      disabled: element.matches(':disabled,[aria-disabled="true"]'),
-      inForm: Boolean(element.closest('form')),
-      download: Boolean(anchor?.hasAttribute('download')),
-    };
-  })).catch(() => []);
-
-  const actionables = [];
-  const matchedRefs = new Set();
-  for (const element of elements) {
-    if (!element || actionables.length >= limit) continue;
-    const matches = refsByRoleAndName.get(`${element.role}:${actionableName(element.label)}`);
-    if (!matches?.length) continue;
-    // Consume in document order so repeated accessible names retain the
-    // role/name/nth mapping used during live revalidation.
-    const { ref, label } = matches.shift();
-    matchedRefs.add(ref);
-    actionables.push({ ref, label, role: element.role, tag: element.tag, href: element.href, disabled: element.disabled, inForm: element.inForm, download: element.download, visible: true });
-  }
-
-  // Some dynamic pages expose an AX link name that differs from its DOM text
-  // (Google result cards are one example). Preserve the fast one-pass matching
-  // above. For unmatched refs, evaluateAll on the nth locator returns an
-  // empty list immediately when a control disappeared. Never wait for each
-  // old control to reappear during discovery.
-  if (actionables.length < 8) {
-    for (const [ref, info] of refs) {
-      if (actionables.length >= limit || performance.now() >= deadline) break;
-      if (matchedRefs.has(ref) || info.frameName || info.frameUrl || !actionableRoles.has(info.role)) continue;
-      try {
-        const metadata = await refToLocator(page, ref, refs).evaluateAll(([element]) => {
-          if (!element) return null;
-          const tag = element.tagName.toLowerCase();
-          const rect = element.getBoundingClientRect();
-          const style = window.getComputedStyle(element);
-          if (!(rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth) || style.visibility === 'hidden' || style.display === 'none') return null;
-          const anchor = element instanceof HTMLAnchorElement ? element : null;
-          return { tag, href: anchor?.href || '', disabled: element.matches(':disabled,[aria-disabled="true"]'), inForm: Boolean(element.closest('form')), download: Boolean(anchor?.hasAttribute('download')) };
-        });
-        if (!metadata) continue;
-        matchedRefs.add(ref);
-        actionables.push({ ref, label: info.name, role: info.role, ...metadata, visible: true });
-      } catch {
-        // This specific ref disappeared or changed while the fallback ran.
-      }
-    }
-  }
-  return actionables;
-}
-
 // Text-input discovery for the /actionables route. Emits a stable per-element
 // targetId (hash of a document-scoped opaque identity token) so a caller can
 // tell whether an input field is the same element across snapshots, plus
@@ -2913,8 +2742,9 @@ async function inputsForRefs(page, refs, deadline) {
   for (const [ref, info] of refs) {
     if (inputs.length >= 100 || performance.now() >= deadline) break;
     // Input metadata only covers the main document. Frame-local metadata must not leave the browser process.
-    if (info.frameName || info.frameUrl || !['textbox', 'searchbox', 'combobox'].includes(info.role)) continue;
+    if (info.frame || !['textbox', 'searchbox', 'combobox'].includes(info.role)) continue;
     const locator = refToLocator(page, ref, refs);
+    if (!locator) continue;
     try {
       const input = await locator.evaluateAll(([element]) => {
         if (!element) return null;
@@ -3304,7 +3134,7 @@ app.post('/pressure/cleanup', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       429:
- *         description: Tab limit reached.
+ *         description: Tab capacity is occupied by active tabs or in-flight tab opens.
  *         content:
  *           application/json:
  *             schema:
@@ -3383,19 +3213,8 @@ app.post('/tabs', async (req, res) => {
         );
       }
       let session = await getSession(userId, { trace: !!trace });
-      
-      let totalTabs = 0;
-      for (const group of session.tabGroups.values()) totalTabs += group.size;
-      
-      // Recycle oldest tab when limits are reached instead of rejecting
-      if (totalTabs >= MAX_TABS_PER_SESSION || getTotalTabCount() >= MAX_TABS_GLOBAL) {
-        const recycled = await recycleOldestTab(session, req.reqId, userId, resolvedSessionKey);
-        if (!recycled) {
-          throw Object.assign(new Error('Maximum tabs per session reached'), { statusCode: 429 });
-        }
-      }
-      
-      const createdPage = await createPageWithRecoveryForUser(userId, session, { trace: !!trace });
+      const reservePage = tabPageReservation(req.reqId, userId, resolvedSessionKey);
+      const createdPage = await createPageWithRecoveryForUser(userId, session, { trace: !!trace, reservePage });
       session = createdPage.session;
       let page = createdPage.page;
       const lease = createdPage.lease;
@@ -3438,7 +3257,7 @@ app.post('/tabs', async (req, res) => {
             }
             session = await getSession(userId, { trace: !!trace });
             const retryGroup = getTabGroup(session, resolvedSessionKey);
-            const { page: retryPage, lease: retryLease } = await createLeasedPage(session);
+            const { page: retryPage, lease: retryLease } = await createLeasedPage(session, reservePage);
             tabState = createTabState(retryPage);
             page = retryPage;
             tabState.lastRequestedUrl = url;
@@ -3596,6 +3415,10 @@ app.post('/tabs', async (req, res) => {
  *               query:
  *                 type: string
  *                 description: Search query for macro.
+ *               deferRefs:
+ *                 type: boolean
+ *                 default: false
+ *                 description: Skip rebuilding element refs on ordinary URL navigation. Take a fresh snapshot before using refs. Search flows keep their own observation behavior.
  *               sessionKey:
  *                 type: string
  *               listItemId:
@@ -3614,6 +3437,9 @@ app.post('/tabs', async (req, res) => {
  *                   type: string
  *                 url:
  *                   type: string
+ *                 refsAvailable:
+ *                   type: boolean
+ *                   description: Whether the navigation produced element refs.
  *                 httpStatus:
  *                   type: integer
  *                   nullable: true
@@ -3633,13 +3459,20 @@ app.post('/tabs', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       500:
+ *         description: A navigation transport failure can close the session at the failure threshold. If recovery is create_new_tab, open a fresh tab before proceeding.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
 app.post('/tabs/:tabId/navigate', async (req, res) => {
   const tabId = req.params.tabId;
   
   try {
-    const { userId, url, macro, query, sessionKey, listItemId } = req.body;
+    const { userId, url, macro, query, sessionKey, listItemId, deferRefs = false } = req.body;
     if (!userId) return res.status(400).json({ error: 'userId required' });
+    if (typeof deferRefs !== 'boolean') return res.status(400).json({ error: 'deferRefs must be a boolean' });
 
     let session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, tabId);
@@ -3652,10 +3485,10 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
       let tabState = found.tabState;
       tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
       
-      let targetUrl = url;
-      if (macro && macro !== '__NO__' && macro !== 'none' && macro !== 'null') {
-        targetUrl = expandMacro(macro, query) || url;
-      }
+      const macroUrl = macro && macro !== '__NO__' && macro !== 'none' && macro !== 'null'
+        ? expandMacro(macro, query)
+        : null;
+      let targetUrl = macroUrl || url;
       const searchFallbacks = getSearchFallbacks(macro, query);
       let searchFallback = null;
       let navigationHttpStatus = null;
@@ -3669,6 +3502,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
         const currentSessionKey = found?.listItemId || resolvedSessionKey;
         const isGoogleSearch = isGoogleSearchUrl(targetUrl);
         const isAmazonSearch = macro === '@amazon_search';
+        const skipRefBuild = deferRefs && !macroUrl && !isGoogleSearch && !isAmazonSearch;
 
         const navigateAmazonSearch = async () => {
           const amazonHomeUrl = 'https://www.amazon.com/';
@@ -3733,6 +3567,11 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
         const navigateCurrentPage = async () => {
           if (isAmazonSearch) return navigateAmazonSearch();
           tabState.lastRequestedUrl = targetUrl;
+          if (skipRefBuild) {
+            tabState.refs = new Map();
+            tabState.lastSnapshot = null;
+            tabState.lastStructure = null;
+          }
           const ac = tabState.navigateAbort = new AbortController();
           const gotoP = withPageLoadDuration('navigate', () => navigatePage(tabState.page, targetUrl, { timeout: NAVIGATE_TIMEOUT_MS }));
           try {
@@ -3907,6 +3746,13 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           } else {
             if (recordNavFailure(userId)) {
               await recoverUserSession(userId, 'navigate_failure');
+              // After teardown a new snapshot of the failed tab is impossible.
+              // Keep explicit destination status codes but classify transport errors consistently.
+              if (!navErr.statusCode) {
+                throw Object.assign(new Error('Navigation failed and the session was closed', { cause: navErr }), {
+                  statusCode: 500, code: 'navigation_session_closed',
+                });
+              }
             }
             throw navErr;
           }
@@ -3968,7 +3814,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
           }
         }
         
-        tabState.refs = await buildRefs(tabState.page);
+        if (!skipRefBuild) tabState.refs = await buildRefs(tabState.page);
         return {
           ok: true,
           tabId,
@@ -4007,6 +3853,81 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
   }
 });
 
+async function getSnapshotView(tabState, options) {
+  const page = tabState.page;
+  const current = {
+    page,
+    revision: getPageRevision(page),
+    url: page.url(),
+    refs: tabState.refs,
+    hasCurrentSnapshot: tabState.lastSnapshot !== null,
+  };
+
+  if (options.offset > 0) {
+    const cached = cachedSnapshotView(tabState.lastSnapshotView, options, current);
+    if (cached) return { view: cached, offset: options.offset };
+    if (current.hasCurrentSnapshot) {
+      return {
+        view: {
+          ...current,
+          id: null,
+          text: tabState.lastSnapshot,
+          structure: tabState.lastStructure,
+          captureStatus: 'available',
+          snapshotKind: 'full',
+        },
+        offset: options.offset,
+      };
+    }
+  }
+
+  const googleSerp = isGoogleSerp(current.url);
+  const capture = googleSerp
+    ? { url: current.url, ...await extractGoogleSerp(page) }
+    : await readPageSnapshot(page, {
+      legacy: options.legacy,
+      includeStructure: !options.scopeRef && (!options.mode || options.mode === 'full'),
+    });
+  const revision = getPageRevision(page);
+  if (page !== tabState.page || page.isClosed() ||
+    revision !== (capture.revision ?? current.revision) || capture.url !== page.url()) {
+    Object.assign(capture, { url: page.url(), structure: null, ...emptyAriaCapture() });
+  }
+  const view = createSnapshotView({ ...capture, page, revision }, options, tabState.lastSnapshotView);
+  tabState.refs = capture.refs;
+  tabState.lastSnapshot = capture.snapshot;
+  tabState.lastStructure = capture.structure ?? null;
+  tabState.lastSnapshotView = view.id ? view : null;
+  if (capture.snapshot) {
+    snapshotBytes.labels(googleSerp ? 'google_serp' : 'full').observe(Buffer.byteLength(capture.snapshot, 'utf8'));
+  }
+  return { view, offset: 0 };
+}
+
+async function snapshotResponse(tabState, options, query) {
+  const { view, offset } = await getSnapshotView(tabState, options);
+  const response = snapshotViewResponse(view, offset);
+  const { page } = tabState;
+  if (query.includeScreenshot === 'true') {
+    const pngBuffer = await page.screenshot({ type: 'png' });
+    response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
+  }
+  if (!options.legacy && query.annotateScreenshot === 'true') {
+    response.screenshotAnnotations = await getRefAnnotations(page, view.refs);
+  }
+  if (view.id && (tabState.page !== view.page || getPageRevision(page) !== view.revision ||
+    page.url() !== view.url || tabState.refs !== view.refs)) throw staleSnapshot();
+  return response;
+}
+
+function handleSnapshotError(err, req, res) {
+  if (err.code === 'stale_snapshot' || err.code === 'invalid_snapshot_options') {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code });
+  }
+  log('warn', 'snapshot failed', { reqId: req.reqId, error: err });
+  return handleRouteError(err, req, res);
+}
+
 // Snapshot
 /**
  * @openapi
@@ -4014,7 +3935,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
  *   get:
  *     tags: [Content]
  *     summary: Accessibility snapshot
- *     description: Returns accessibility tree text and element refs from the same capture. An unavailable capture returns empty text and no refs. Supports pagination via offset.
+ *     description: Returns accessibility tree text and element refs from the same capture. An unavailable capture returns empty text, no refs, and captureStatus unavailable. Supports pagination via offset.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4037,6 +3958,31 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
  *         schema:
  *           type: integer
  *         description: Character offset for paginated retrieval.
+ *       - name: mode
+ *         in: query
+ *         schema:
+ *           type: string
+ *           enum: [full, compact, changed]
+ *           default: full
+ *         description: Compact retains controls and key accessibility context. Changed compares against a matching snapshotId, or starts with a full view.
+ *       - name: scopeRef
+ *         in: query
+ *         schema:
+ *           type: string
+ *         description: Restrict text to a current element ref and its subtree.
+ *       - name: maxChars
+ *         in: query
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 80000
+ *         description: Cap text characters per page. Explicit caps use contiguous pages.
+ *       - name: snapshotId
+ *         in: query
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *         description: Required with offset for non-default views. On the first page of changed mode, use this as the baseline.
  *       - name: includeScreenshot
  *         in: query
  *         schema:
@@ -4060,6 +4006,16 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
  *                   type: string
  *                 snapshot:
  *                   type: string
+ *                 snapshotId:
+ *                   type: string
+ *                   format: uuid
+ *                   nullable: true
+ *                 snapshotKind:
+ *                   type: string
+ *                   enum: [full, delta, unchanged]
+ *                 captureStatus:
+ *                   type: string
+ *                   enum: [available, unavailable]
  *                 structure:
  *                   type: object
  *                   description: Optional bounded read-only DOM summary of forms and tables. The snapshot field remains unchanged.
@@ -4073,8 +4029,21 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
  *                   type: boolean
  *                 nextOffset:
  *                   type: integer
+ *                   nullable: true
+ *       400:
+ *         description: Invalid snapshot options.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       404:
  *         description: Tab not found.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       409:
+ *         description: Snapshot or scope is stale. Request a fresh snapshot.
  *         content:
  *           application/json:
  *             schema:
@@ -4084,116 +4053,35 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
   try {
     const userId = req.query.userId;
     if (!userId) return res.status(400).json({ error: 'userId required' });
-    const format = req.query.format || 'text';
-    const offset = parseInt(req.query.offset) || 0;
+    const options = snapshotOptions(req.query);
+    const { tabId } = req.params;
     const session = sessions.get(normalizeUserId(userId));
-    const found = session && findTab(session, req.params.tabId);
-    if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
+    const found = session && findTab(session, tabId);
+    if (!found) return tabNotFoundResponse(res, tabId);
     session.lastAccess = Date.now();
-    
-    const { tabState } = found;
+
+    let { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
-
-    // Cached chunk retrieval for offset>0 requests
-    if (offset > 0 && tabState.lastSnapshot) {
-      const win = windowSnapshot(tabState.lastSnapshot, offset);
-      const response = { url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
-      if (req.query.includeScreenshot === 'true') {
-        const pngBuffer = await tabState.page.screenshot({ type: 'png' });
-        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
-      }
-      if (req.query.annotateScreenshot === 'true') {
-        response.screenshotAnnotations = await getRefAnnotations(tabState.page, tabState.refs);
-      }
-      log('info', 'snapshot (cached offset)', { reqId: req.reqId, tabId: req.params.tabId, offset, totalChars: win.totalChars });
-      return res.json(response);
-    }
-
-    const result = await withUserLimit(userId, () => withTimeout((async () => {
-      if (proxyPool?.canRotateSessions && isGoogleSearchUrl(tabState.lastRequestedUrl || '')) {
+    const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
+      if (options.offset === 0 && !options.snapshotId && proxyPool?.canRotateSessions && isGoogleSearchUrl(tabState.lastRequestedUrl || '')) {
         const blocked = await isGoogleSearchBlocked(tabState.page);
         const unavailable = !blocked && await isGoogleUnavailable(tabState.page);
         if (blocked || unavailable) {
           const rotated = await rotateGoogleTab(userId, found.listItemId, req.params.tabId, tabState, blocked ? 'google_search_block_snapshot' : 'google_search_unavailable_snapshot', req.reqId);
-          if (rotated) {
-            tabState.page = rotated.tabState.page;
-            tabState.refs = rotated.tabState.refs;
-            tabState.visitedUrls = rotated.tabState.visitedUrls;
-            tabState.downloads = rotated.tabState.downloads;
-            tabState.toolCalls = rotated.tabState.toolCalls;
-            tabState.consecutiveTimeouts = rotated.tabState.consecutiveTimeouts;
-            tabState.lastSnapshot = rotated.tabState.lastSnapshot;
-            tabState.lastRequestedUrl = rotated.tabState.lastRequestedUrl;
-            tabState.googleRetryCount = rotated.tabState.googleRetryCount;
-          }
+          if (rotated) tabState = rotated.tabState;
         }
       }
 
-      const pageUrl = tabState.page.url();
-      
-      // Google SERP fast path -- DOM extraction instead of ariaSnapshot
-      if (isGoogleSerp(pageUrl)) {
-        const { refs: googleRefs, snapshot: googleSnapshot } = await extractGoogleSerp(tabState.page);
-        tabState.refs = googleRefs;
-        tabState.lastSnapshot = googleSnapshot;
-        snapshotBytes.labels('google_serp').observe(Buffer.byteLength(googleSnapshot, 'utf8'));
-        const annotatedYaml = googleSnapshot;
-        const win = windowSnapshot(annotatedYaml, 0);
-        const response = {
-          url: pageUrl,
-          snapshot: win.text,
-          refsCount: tabState.refs.size,
-          truncated: win.truncated,
-          totalChars: win.totalChars,
-          hasMore: win.hasMore,
-          nextOffset: win.nextOffset,
-        };
-        if (req.query.includeScreenshot === 'true') {
-          const pngBuffer = await tabState.page.screenshot({ type: 'png' });
-          response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
-        }
-        if (req.query.annotateScreenshot === 'true') {
-          response.screenshotAnnotations = await getRefAnnotations(tabState.page, tabState.refs);
-        }
-        return response;
-      }
-      
-      const { url: capturedUrl, refs, snapshot, structure } = await readPageSnapshot(tabState.page);
-      const annotatedYaml = snapshot || '';
-      tabState.refs = refs;
-      tabState.lastSnapshot = annotatedYaml;
-      tabState.lastStructure = structure;
-      if (annotatedYaml) snapshotBytes.labels('full').observe(Buffer.byteLength(annotatedYaml, 'utf8'));
-      const win = windowSnapshot(annotatedYaml, 0);
+      return snapshotResponse(tabState, options, req.query);
+    }, requestTimeoutMs()));
 
-      const response = {
-        url: capturedUrl,
-        snapshot: win.text,
-        structure,
-        refsCount: refs.size,
-        truncated: win.truncated,
-        totalChars: win.totalChars,
-        hasMore: win.hasMore,
-        nextOffset: win.nextOffset,
-      };
-
-      if (req.query.includeScreenshot === 'true') {
-        const pngBuffer = await tabState.page.screenshot({ type: 'png' });
-        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
-      }
-      if (req.query.annotateScreenshot === 'true') {
-        response.screenshotAnnotations = await getRefAnnotations(tabState.page, refs);
-      }
-
-      return response;
-    })(), requestTimeoutMs(), 'snapshot'));
-
-    pluginEvents.emit('tab:snapshot', { userId: req.query.userId, tabId: req.params.tabId, snapshot: result.snapshot });
-    log('info', 'snapshot', { reqId: req.reqId, tabId: req.params.tabId, url: result.url, snapshotLen: result.snapshot?.length, refsCount: result.refsCount, hasScreenshot: !!result.screenshot, hasAnnotations: !!result.screenshotAnnotations, truncated: result.truncated });
+    if (options.offset === 0) {
+      pluginEvents.emit('tab:snapshot', { userId, tabId, snapshot: result.snapshot });
+    }
+    log('info', 'snapshot', { reqId: req.reqId, tabId, url: result.url, snapshotLen: result.snapshot.length, refsCount: result.refsCount, hasScreenshot: !!result.screenshot, hasAnnotations: !!result.screenshotAnnotations, truncated: result.truncated });
     res.json(result);
   } catch (err) {
-    log('error', 'snapshot failed', { reqId: req.reqId, tabId: req.params.tabId, error: err.message });
-    handleRouteError(err, req, res);
+    handleSnapshotError(err, req, res);
   }
 });
 
@@ -4425,7 +4313,8 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  * /tabs/{tabId}/wait:
  *   post:
  *     tags: [Interaction]
- *     summary: Wait for a selector or timeout
+ *     summary: Wait for a selector state or page readiness
+ *     description: A selector wait uses the first matching element and skips generic page settling. All wait phases share the timeout.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4444,9 +4333,27 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *                 type: string
  *               selector:
  *                 type: string
+ *                 minLength: 1
+ *                 description: Playwright selector for a targeted wait.
+ *               state:
+ *                 type: string
+ *                 enum: [attached, detached, visible, hidden]
+ *                 default: visible
+ *                 description: Element state to wait for when a selector is provided.
  *               timeout:
  *                 type: integer
- *                 description: Max wait in ms.
+ *                 minimum: 1
+ *                 maximum: 60000
+ *                 default: 10000
+ *                 description: Total wait budget in milliseconds.
+ *               waitForNetwork:
+ *                 type: boolean
+ *                 default: true
+ *                 description: Include network idle in a generic page readiness wait.
+ *               dismissConsent:
+ *                 type: boolean
+ *                 default: false
+ *                 description: Attempt to dismiss a consent dialog within the wait budget.
  *     responses:
  *       200:
  *         description: Wait completed.
@@ -4457,6 +4364,15 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  *               properties:
  *                 ok:
  *                   type: boolean
+ *                 ready:
+ *                   type: boolean
+ *                   description: Whether the requested condition was reached within the wait budget.
+ *       400:
+ *         description: Invalid selector, state, or timeout.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       404:
  *         description: Tab not found.
  *         content:
@@ -4466,14 +4382,24 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
  */
 app.post('/tabs/:tabId/wait', async (req, res) => {
   try {
-    const { userId, timeout = 10000, waitForNetwork = true, dismissConsent = false } = req.body;
+    const { userId, selector, state, timeout = 10000, waitForNetwork = true, dismissConsent = false } = req.body;
+    if (typeof dismissConsent !== 'boolean') return res.status(400).json({ error: 'dismissConsent must be a boolean' });
+    if (selector !== undefined && (typeof selector !== 'string' || !selector.trim())) {
+      return res.status(400).json({ error: 'selector must be a non-empty string' });
+    }
+    if (state !== undefined && (selector === undefined || !SELECTOR_WAIT_STATES.includes(state))) {
+      return res.status(400).json({ error: 'state requires a selector and must be attached, detached, visible, or hidden' });
+    }
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_PAGE_WAIT_TIMEOUT_MS) {
+      return res.status(400).json({ error: `timeout must be an integer from 1 to ${MAX_PAGE_WAIT_TIMEOUT_MS} ms` });
+    }
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
     session.lastAccess = Date.now();
     
     const { tabState } = found;
-    const ready = await waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent });
+    const ready = await waitForPageReady(tabState.page, { selector, state, timeout, waitForNetwork, dismissConsent, log });
     
     res.json({ ok: true, ready });
   } catch (err) {
@@ -4522,19 +4448,48 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *                     type: number
  *                   y:
  *                     type: number
+ *               activation:
+ *                 type: string
+ *                 enum: [pointer, keyboard]
+ *                 default: pointer
+ *                 description: Keyboard requires an operator-enabled origin and a unique, reversible native button outside forms. Never use for a consequential action.
+ *               expectedVisible:
+ *                 type: string
+ *                 maxLength: 512
+ *                 description: CSS selector that must become visible after keyboard activation. Required for keyboard only. Never retry an uncertain outcome automatically.
  *               expected_role:
  *                 type: string
- *                 description: Optional precondition. The click is refused with a 200 semantic_target_mismatch result (and a fresh snapshot) if the ref no longer resolves to this ARIA role.
+ *                 description: Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this ARIA role. Returns semantic_target_mismatch with a fresh snapshot when the check fails.
  *               expected_accessible_name:
  *                 type: string
- *                 description: Optional precondition. The click is refused with a 200 semantic_target_mismatch result (and a fresh snapshot) if the ref no longer resolves to this accessible name.
+ *                 description: Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this accessible name. Returns semantic_target_mismatch with a fresh snapshot when the check fails.
  *     responses:
  *       200:
- *         description: Click result with optional post-action snapshot.
+ *         description: Click result or semantic target mismatch. A unique popup observed from the clicked tab can be returned.
  *         content:
  *           application/json:
  *             schema:
  *               type: object
+ *               properties:
+ *                 ok:
+ *                   type: boolean
+ *                 url:
+ *                   type: string
+ *                   description: Current or last known URL of the clicked tab.
+ *                 activeTabId:
+ *                   type: string
+ *                   description: Managed tab ID of the live popup, when uniquely observed.
+ *                 activeTabUrl:
+ *                   type: string
+ *                   description: Current URL of the popup identified by activeTabId.
+ *                 tabClosed:
+ *                   type: boolean
+ *                   description: True if the clicked tab has closed.
+ *                 observationIncomplete:
+ *                   type: boolean
+ *                   description: True if the click completed but the post-click observation did not.
+ *                 refsAvailable:
+ *                   type: boolean
  *       400:
  *         description: Bad request.
  *         content:
@@ -4547,8 +4502,14 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       422:
+ *         description: Keyboard activation is unavailable for the origin or control. No key was sent.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       409:
- *         description: Page changed during the click; caller should take a fresh snapshot and retry with current refs.
+ *         description: Click dispatch could not be confirmed. Inspect the current page or verify the result before deciding whether to click again.
  *         content:
  *           application/json:
  *             schema:
@@ -4556,9 +4517,12 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  */
 app.post('/tabs/:tabId/click', async (req, res) => {
   const tabId = req.params.tabId;
+  let click;
   
   try {
     const { userId, ref, selector, coordinates, expected_role: expectedRoleInput, expected_accessible_name: expectedAccessibleNameInput } = req.body;
+    const validationError = activationError(req.body);
+    if (validationError) return res.status(400).json({ error: validationError });
     const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
       ? expectedRoleInput.trim().toLowerCase()
       : undefined;
@@ -4570,78 +4534,23 @@ app.post('/tabs/:tabId/click', async (req, res) => {
     const found = session && findTab(session, tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
     session.lastAccess = Date.now();
-    
+
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
-    
+
     const hasCoordinates = coordinates && Number.isFinite(Number(coordinates.x)) && Number.isFinite(Number(coordinates.y));
     if (!ref && !selector && !hasCoordinates) {
       return res.status(400).json({ error: 'ref, selector, or coordinates {x, y} required' });
     }
     const selectorErr = selectorValidationError(selector);
     if (selectorErr) throw invalidSelectorError(selectorErr);
-    
+
+    click = observeTabClick(session, tabState);
     const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
       const clickStart = Date.now();
       const remainingBudget = () => Math.max(0, HANDLER_TIMEOUT_MS - 2000 - (Date.now() - clickStart));
-      // Full mouse event sequence for stubborn JS click handlers (mirrors Swift WebView.swift)
-      // Dispatches: mouseover -> mouseenter -> mousedown -> mouseup -> click
-      const dispatchDomClick = async (locator) => {
-        await locator.evaluate((element) => {
-          if (!(element instanceof HTMLElement)) throw new Error('Element is not an HTMLElement');
-          element.click();
-        });
-        log('info', 'DOM click dispatched after Playwright click failure');
-      };
-
-      const dispatchMouseSequence = async (locator) => {
-        // boundingBox() with no timeout inherits Playwright's 30s default, which
-        // silently eats the entire handler budget when the element detached after
-        // the failed click attempt (the page changed under us). Bound it to the
-        // remaining budget (capped at 3s) so the route fails fast with an
-        // actionable 422 instead of blowing HANDLER_TIMEOUT_MS into a 500.
-        // NOTE: the message deliberately avoids the 'timed out after' phrase so
-        // isTimeoutError() doesn't classify a detached element as a navigation
-        // timeout and destroy the whole session in handleRouteError().
-        const bboxTimeout = Math.max(500, Math.min(3000, remainingBudget()));
-        let box;
-        try {
-          box = await locator.boundingBox({ timeout: bboxTimeout });
-        } catch (e) {
-          const detachedErr = new Error(`Element not actionable: no bounding box within ${bboxTimeout}ms (element likely detached after page change). Call snapshot to refresh refs and retry.`);
-          detachedErr.statusCode = 422;
-          throw detachedErr;
-        }
-        if (!box) throw new Error('Element not visible (no bounding box)');
-        
-        const x = box.x + box.width / 2;
-        const y = box.y + box.height / 2;
-        
-        // Move mouse to element (triggers mouseover/mouseenter)
-        await withTimeout(tabState.page.mouse.move(x, y), Math.max(1, remainingBudget()), 'native mouse move');
-        await tabState.page.waitForTimeout(50);
-        
-        // Full click sequence
-        await withTimeout(tabState.page.mouse.down(), Math.max(1, remainingBudget()), 'native mouse down');
-        await tabState.page.waitForTimeout(50);
-        await withTimeout(tabState.page.mouse.up(), Math.max(1, remainingBudget()), 'native mouse up');
-        
-        log('info', 'mouse sequence dispatched', { x: x.toFixed(0), y: y.toFixed(0) });
-      };
-      
-      const recoverForceClickFailure = async (locator) => {
-        try {
-          await dispatchDomClick(locator);
-        } catch (domErr) {
-          log('warn', 'DOM click fallback failed, trying mouse sequence', { error: domErr.message });
-          await dispatchMouseSequence(locator);
-        }
-      };
-
-      // On Google SERPs, skip the normal click attempt (always intercepted by overlays)
-      // and go directly to force click -- saves 5s timeout per click
       const onGoogleSerp = isGoogleSerp(tabState.page.url());
-      
+
       const doClick = async (locatorOrSelector, isLocator) => {
         let locator = isLocator ? locatorOrSelector : tabState.page.locator(locatorOrSelector);
         // CSS selectors supplied by callers can match both the visible menu and
@@ -4656,43 +4565,10 @@ app.post('/tabs/:tabId/click', async (req, res) => {
             log('info', 'click constrained selector to visible match', { selector: locatorOrSelector });
           }
         }
-        const click = async (options) => clickWithDownloadGuard(tabState, () => locator.click(options));
-        
-        if (onGoogleSerp) {
-          try {
-            await click({ timeout: 3000, force: true });
-          } catch (forceErr) {
-            log('warn', 'google force click failed, trying DOM click fallback');
-            await recoverForceClickFailure(locator);
-          }
-          return;
-        }
-        
-        try {
-          // First try normal click (respects visibility, enabled, not-obscured)
-          await click({ timeout: 3000 });
-        } catch (err) {
-          // Fallback 1: If intercepted by overlay, retry with force
-          if (err.message.includes('intercepts pointer events')) {
-            log('warn', 'click intercepted, retrying with force');
-            try {
-              await click({ timeout: 3000, force: true });
-            } catch (forceErr) {
-              log('warn', 'force click failed, trying DOM click fallback');
-              await recoverForceClickFailure(locator);
-            }
-          } else if (err.message.includes('not visible') || err.message.toLowerCase().includes('timeout')) {
-            log('warn', 'click timeout, retrying with force');
-            try {
-              await click({ timeout: Math.max(1, Math.min(3000, remainingBudget())), force: true });
-            } catch (forceErr) {
-              log('warn', 'force click failed, trying DOM click fallback');
-              await recoverForceClickFailure(locator);
-            }
-          } else {
-            throw err;
-          }
-        }
+        await dispatchLocatorClick(click, () => clickWithDownloadGuard(tabState, () => locator.click({
+          timeout: Math.max(1, Math.min(3000, remainingBudget())),
+          ...(onGoogleSerp ? { force: true } : {}),
+        })));
       };
       
       if (hasCoordinates) {
@@ -4702,20 +4578,34 @@ app.post('/tabs/:tabId/click', async (req, res) => {
         const y = Number(coordinates.y);
         await withTimeout(tabState.page.mouse.move(x, y), Math.max(1, remainingBudget()), 'native mouse move');
         await tabState.page.waitForTimeout(50);
-        await withTimeout(tabState.page.mouse.click(x, y), Math.max(1, remainingBudget()), 'native mouse click');
+        await click.dispatch(() => withTimeout(tabState.page.mouse.click(x, y), Math.max(1, remainingBudget()), 'native mouse click'));
         log('info', 'coordinate click dispatched', { x: x.toFixed(0), y: y.toFixed(0) });
         // Coordinate clicks usually target challenge widgets inside cross-origin
         // iframes, where a post-click ref rebuild is slow and worthless. Return
         // now; the caller re-snapshots before its next decision.
         await tabState.page.waitForTimeout(300);
-        tabState.lastSnapshot = null;
-        tabState.refs = new Map();
+        click.finish();
         const clickedUrl = tabState.page.url();
         tabState.visitedUrls.add(clickedUrl);
-        return { ok: true, url: clickedUrl, refsAvailable: false };
+        return { ok: true, ...click.details(), refsAvailable: false };
+      } else if (ref && (expectedRole || expectedAccessibleName !== undefined)) {
+        const { target, mismatch } = await guardedClickTarget(
+          tabState, ref, expectedRole, expectedAccessibleName, Math.max(1, Math.min(500, remainingBudget())),
+        );
+        if (mismatch) return mismatch;
+        try {
+          if (req.body.activation === 'keyboard') {
+            await activateButton(tabState.page, tabState.refs.get(ref), req.body,
+              input => click.dispatch(input), remainingBudget(), target);
+          } else {
+            await doClick(target, true);
+          }
+        } finally {
+          await target.dispose().catch(() => {});
+        }
       } else if (ref) {
         let locator = refToLocator(tabState.page, ref, tabState.refs);
-        if (!locator) {
+        if (!tabState.refs.has(ref)) {
           // Use tight timeout (4s max) to leave budget for click + post-click buildRefs
           log('info', 'auto-refreshing refs before click', { ref, hadRefs: tabState.refs.size });
           try {
@@ -4734,37 +4624,31 @@ app.post('/tabs/:tabId/click', async (req, res) => {
           const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none';
           throw new StaleRefsError(ref, maxRef, tabState.refs.size);
         }
-        // Optional semantic precondition: refuse to click if the ref no longer
-        // resolves to the role / accessible name the caller expected. Prevents
-        // acting on a stale ref that now points at a different element.
-        if (expectedRole || expectedAccessibleName !== undefined) {
-          const mismatch = await semanticTargetMismatchResult(tabState, ref, expectedRole, expectedAccessibleName);
-          if (mismatch) return mismatch;
-          locator = refToLocator(tabState.page, ref, tabState.refs);
-          if (!locator) throw new StaleRefsError(ref, 'none', tabState.refs.size);
-        }
         await doClick(locator, true);
       } else {
         await doClick(selector, false);
       }
       
+      if (tabState.page.isClosed()) {
+        return { ok: true, ...click.details(), refsAvailable: false };
+      }
+
       // If clicking on a Google SERP, wait for potential navigation to complete
       if (onGoogleSerp) {
         try {
           await tabState.page.waitForLoadState('domcontentloaded', { timeout: 3000 });
         } catch {}
         await tabState.page.waitForTimeout(200);
+        click.finish();
         // Skip buildRefs here -- SERP clicks typically navigate to a new page,
         // and the caller always requests /snapshot next which rebuilds refs.
-        tabState.lastSnapshot = null;
-        tabState.refs = new Map();
         const newUrl = tabState.page.url();
         tabState.visitedUrls.add(newUrl);
-        return { ok: true, url: newUrl, refsAvailable: false };
+        return { ok: true, ...click.details(), refsAvailable: false };
       }
 
       await waitForClickReadiness(tabState.page, remainingBudget());
-      tabState.lastSnapshot = null;
+      click.finish();
       // buildRefs after click -- use remaining budget (min 2s) so we don't blow the handler timeout.
       // If it times out, return without refs (caller's next /snapshot will rebuild them).
       const postClickBudget = Math.max(2000, remainingBudget());
@@ -4781,36 +4665,22 @@ app.post('/tabs/:tabId/click', async (req, res) => {
       
       const newUrl = tabState.page.url();
       tabState.visitedUrls.add(newUrl);
-      return { ok: true, url: newUrl, refsAvailable: tabState.refs.size > 0 };
+      return { ok: true, ...click.details(), refsAvailable: tabState.refs.size > 0 };
     }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, tabId, 'operation_timeout', userId)));
     
-    log('info', 'clicked', { reqId: req.reqId, tabId, url: result.url });
-    pluginEvents.emit('tab:click', { userId: req.body.userId, tabId, ref: req.body.ref, selector: req.body.selector });
+    if (result.ok) {
+      log('info', 'clicked', { reqId: req.reqId, tabId, url: result.url });
+      pluginEvents.emit('tab:click', { userId, tabId, ref, selector });
+    }
     res.json(result);
   } catch (err) {
+    if (err.code === 'keyboard_ineligible') return res.status(422).json({ error: err.message, code: err.code });
     log('error', 'click failed', { reqId: req.reqId, tabId, error: err.message });
-    if (err.code !== 'tab_timeout' && err.message?.includes('timed out')) {
-      try {
-        const session = sessions.get(normalizeUserId(req.body.userId));
-        const found = session && findTab(session, tabId);
-        if (found?.tabState?.page && !found.tabState.page.isClosed()) {
-          found.tabState.refs = await refreshTabRefs(found.tabState, { reason: 'click_timeout' });
-          found.tabState.lastSnapshot = null;
-          return res.status(409).json({
-            error: 'Page changed during click. Call snapshot to see the current state and retry with current refs.',
-            code: 'page_changed',
-            retryable: true,
-            recovery: 'snapshot_then_retry',
-            hint: 'The page may have changed. Call snapshot to see the current state and retry.',
-            url: safePageUrl(found.tabState.page),
-            refsCount: found.tabState.refs.size,
-          });
-        }
-      } catch (refreshErr) {
-        log('warn', 'post-timeout refresh failed', { error: refreshErr.message });
-      }
-    }
+    const failure = clickFailure(click, err);
+    if (failure) return res.status(failure.status).json(failure.body);
     handleRouteError(err, req, res);
+  } finally {
+    click?.finish();
   }
 });
 
@@ -5098,7 +4968,7 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
         let locator;
         if (ref) {
           locator = refToLocator(tabState.page, ref, tabState.refs);
-          if (!locator) {
+          if (!tabState.refs.has(ref)) {
             try {
               tabState.refs = await refreshTabRefs(tabState, { reason: 'pre_upload', timeoutMs: UPLOAD_REFS_TIMEOUT_MS });
             } catch (e) { /* proceed without refresh */ }
@@ -5189,6 +5059,61 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
   }
 });
 
+async function typeTab(session, tabId, tabState, userId, params) {
+  const { ref, selector, text, mode = 'fill', delay = 30, submit = false, pressEnter = false } = params;
+  const validationError = typeValidationError({ ref, selector, text, mode, delay }, HANDLER_TIMEOUT_MS);
+  if (validationError) throw Object.assign(new Error(validationError), { code: 'invalid_type_input', statusCode: 400 });
+  const selectorErr = selectorValidationError(selector);
+  if (selectorErr) throw invalidSelectorError(selectorErr);
+
+  const closeTab = () => destroyTimedOutTab(session, tabId, 'type_timeout', userId);
+  const resolveLocator = async (timeoutMs) => {
+    if (!ref) return mode === 'fill' ? tabState.page.locator(selector) : null;
+    let locator = refToLocator(tabState.page, ref, tabState.refs);
+    if (!locator) {
+      log('info', 'auto-refreshing refs before type', { ref, hadRefs: tabState.refs.size, mode });
+      try {
+        tabState.refs = await refreshTabRefs(tabState, { reason: 'type', timeoutMs });
+      } catch (err) {
+        if (err.message === 'type_refs_timeout') throw new TypeTimeoutError({ mutationStarted: false, tabKept: true });
+        throw err;
+      }
+      locator = refToLocator(tabState.page, ref, tabState.refs);
+    }
+    if (!locator) {
+      const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none';
+      throw new StaleRefsError(ref, maxRef, tabState.refs.size);
+    }
+    return locator;
+  };
+
+  // Allow an expired in-flight input operation to close its page before responding.
+  const lockWatchdogMs = HANDLER_TIMEOUT_MS + PAGE_CLOSE_TIMEOUT_MS + PAGE_FORCE_CLOSE_TIMEOUT_MS + 1000;
+  await withTabLock(tabId, async () => {
+    try {
+      await typeIntoPage(tabState.page, {
+        text, mode, delay, submit: submit || pressEnter, focusSelector: selector,
+      }, { timeoutMs: HANDLER_TIMEOUT_MS, resolveLocator, closeTab });
+    } catch (err) {
+      if (err instanceof TypeTimeoutError || err.message?.includes('not an <input>')) {
+        tabState.lastSnapshot = null;
+        tabState.lastStructure = null;
+      }
+      throw err;
+    }
+  }, lockWatchdogMs);
+}
+
+function sendTypeTimeout(res, error) {
+  return res.status(504).json({
+    error: error.message,
+    code: error.code,
+    retryable: error.retryable,
+    tabKept: error.tabKept,
+    ...(error.retryable ? { recovery: 'snapshot_then_retry' } : {}),
+  });
+}
+
 // Type
 /**
  * @openapi
@@ -5196,7 +5121,7 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
  *   post:
  *     tags: [Interaction]
  *     summary: Type text into an element
- *     description: Types text into a focused element or a specific ref/selector.
+ *     description: Fill a target or type keyboard events into the current focus or a specific ref/selector. The keyboard character count multiplied by at least 1 ms per character must fit within 10 seconds and the configured handler timeout.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -5219,12 +5144,22 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
  *                 type: string
  *               text:
  *                 type: string
- *               clear:
- *                 type: boolean
- *                 description: Clear field before typing.
+ *               mode:
+ *                 type: string
+ *                 enum: [fill, keyboard]
+ *                 default: fill
+ *               delay:
+ *                 type: number
+ *                 default: 30
+ *                 minimum: 0
+ *                 maximum: 1000
+ *                 description: Delay per character in keyboard mode, in milliseconds.
  *               submit:
  *                 type: boolean
  *                 description: Press Enter after typing.
+ *               pressEnter:
+ *                 type: boolean
+ *                 description: Alias for submit.
  *     responses:
  *       200:
  *         description: Type result.
@@ -5250,12 +5185,18 @@ app.post('/tabs/:tabId/upload', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       504:
+ *         description: Typing timed out. If input may have reached the page, retryable is false. An unfinished input action can cause the tab to close (tabKept is false).
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
 app.post('/tabs/:tabId/type', async (req, res) => {
   const tabId = req.params.tabId;
   
   try {
-    const { userId, ref, selector, text, mode = 'fill', delay = 30, submit = false, pressEnter = false } = req.body;
+    const { userId, ref, text, mode } = req.body;
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
@@ -5264,75 +5205,21 @@ app.post('/tabs/:tabId/type', async (req, res) => {
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
     
-    if (mode !== 'fill' && mode !== 'keyboard') {
-      return res.status(400).json({ error: "mode must be 'fill' or 'keyboard'" });
-    }
-    if (typeof text !== 'string') {
-      return res.status(400).json({ error: 'text is required' });
-    }
-    // keyboard mode: ref/selector are optional (types into current focus)
-    if (mode === 'fill' && !ref && !selector) {
-      return res.status(400).json({ error: 'ref or selector required for mode=fill' });
-    }
-    const selectorErr = selectorValidationError(selector);
-    if (selectorErr) throw invalidSelectorError(selectorErr);
-    const shouldSubmit = submit || pressEnter;
+    await typeTab(session, tabId, tabState, userId, req.body);
     
-    await withTabLock(tabId, async () => {
-      // Resolve and focus the target if ref/selector provided
-      let locator = null;
-      if (ref) {
-        locator = refToLocator(tabState.page, ref, tabState.refs);
-        if (!locator) {
-          log('info', 'auto-refreshing refs before type', { ref, hadRefs: tabState.refs.size, mode });
-          tabState.refs = await refreshTabRefs(tabState, { reason: 'type' });
-          locator = refToLocator(tabState.page, ref, tabState.refs);
-        }
-        if (!locator) { const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none'; throw new StaleRefsError(ref, maxRef, tabState.refs.size); }
-      }
-      
-      if (mode === 'fill') {
-        if (locator) {
-          await fillLocator(locator, text);
-        } else {
-          await fillLocator(tabState.page.locator(selector), text);
-        }
-      } else {
-        // keyboard mode -- char-by-char real key events (required for Ember/contenteditable)
-        if (locator) {
-          await locator.focus({ timeout: 10000 });
-        } else if (selector) {
-          await tabState.page.focus(selector, { timeout: 10000 });
-        }
-        await tabState.page.keyboard.type(text, { delay });
-      }
-      if (shouldSubmit) await tabState.page.keyboard.press('Enter');
-    });
-    
-    pluginEvents.emit('tab:type', typeEventPayload({ userId: req.body.userId, tabId, text: req.body.text, ref: req.body.ref, mode: req.body.mode }));
+    pluginEvents.emit('tab:type', typeEventPayload({ userId, tabId, text, ref, mode }));
     res.json({ ok: true });
   } catch (err) {
     log('error', 'type failed', { reqId: req.reqId, error: err.message });
-    if (err.message?.includes('timed out') || err.message?.includes('not an <input>')) {
-      try {
-        const session = sessions.get(normalizeUserId(req.body.userId));
-        const found = session && findTab(session, tabId);
-        if (found?.tabState?.page && !found.tabState.page.isClosed()) {
-          found.tabState.refs = await refreshTabRefs(found.tabState, { reason: 'type_timeout' });
-          found.tabState.lastSnapshot = null;
-          return res.status(409).json({
-            error: 'Page changed during type. Call snapshot to see the current state and retry with current refs.',
-            code: 'page_changed',
-            retryable: true,
-            recovery: 'snapshot_then_retry',
-            hint: 'The page may have changed. Call snapshot to see the current state and retry.',
-            url: safePageUrl(found.tabState.page),
-            refsCount: found.tabState.refs.size,
-          });
-        }
-      } catch (refreshErr) {
-        log('warn', 'post-timeout refresh failed', { error: refreshErr.message });
-      }
+    if (err.code === 'invalid_type_input') return res.status(400).json({ error: err.message });
+    if (err instanceof TypeTimeoutError) return sendTypeTimeout(res, err);
+    if (err.message?.includes('not an <input>')) {
+      return res.status(409).json({
+        error: 'Page changed during type. Call snapshot to see the current state and retry with current refs.',
+        code: 'page_changed',
+        retryable: true,
+        recovery: 'snapshot_then_retry',
+      });
     }
     handleRouteError(err, req, res);
   }
@@ -5405,7 +5292,7 @@ app.post('/tabs/:tabId/select', async (req, res) => {
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
     await withTabLock(tabId, async () => {
       let locator = ref ? refToLocator(tabState.page, ref, tabState.refs) : tabState.page.locator(selector);
-      if (!locator && ref) {
+      if (ref && !tabState.refs.has(ref)) {
         tabState.refs = await refreshTabRefs(tabState, { reason: 'select' });
         locator = refToLocator(tabState.page, ref, tabState.refs);
       }
@@ -5752,7 +5639,7 @@ app.post('/tabs/:tabId/mouse-wheel', async (req, res) => {
       let targetX, targetY;
       if (ref) {
         let locator = refToLocator(tabState.page, ref, tabState.refs);
-        if (!locator) {
+        if (!tabState.refs.has(ref)) {
           try {
             const preWheelBudget = Math.min(4000, remainingBudget());
             tabState.refs = await refreshTabRefs(tabState, { reason: 'pre_wheel', timeoutMs: preWheelBudget });
@@ -6330,6 +6217,8 @@ app.get('/tabs/:tabId/links', async (req, res) => {
  *         description: Saved PDF download artifact.
  *       404:
  *         description: Tab not found.
+ *       413:
+ *         description: Current resource exceeds the 50 MiB artifact limit.
  *       415:
  *         description: Current resource is not a PDF.
  */
@@ -6357,14 +6246,18 @@ app.post('/tabs/:tabId/fetch-current-resource', async (req, res) => {
     } else {
       source = 'refetch';
       const response = await tabState.page.context().request.get(url);
-      const headers = response.headers();
-      mimeType = String(headers['content-type'] || '').split(';', 1)[0].toLowerCase();
-      if (mimeType !== 'application/pdf') return res.status(415).json({ error: 'Current resource is not a PDF' });
-      const declaredBytes = Number(headers['content-length']);
-      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_FETCHED_RESOURCE_BYTES) {
-        return res.status(413).json({ error: `Current resource exceeds ${MAX_FETCHED_RESOURCE_BYTES} byte limit` });
+      try {
+        const headers = response.headers();
+        mimeType = String(headers['content-type'] || '').split(';', 1)[0].toLowerCase();
+        if (mimeType !== 'application/pdf') return res.status(415).json({ error: 'Current resource is not a PDF' });
+        const declaredBytes = Number(headers['content-length']);
+        if (Number.isFinite(declaredBytes) && declaredBytes > MAX_FETCHED_RESOURCE_BYTES) {
+          return res.status(413).json({ error: `Current resource exceeds ${MAX_FETCHED_RESOURCE_BYTES} byte limit` });
+        }
+        body = await response.body();
+      } finally {
+        await response.dispose().catch(() => {});
       }
-      body = await response.body();
     }
     if (body.length > MAX_FETCHED_RESOURCE_BYTES) {
       return res.status(413).json({ error: `Current resource exceeds ${MAX_FETCHED_RESOURCE_BYTES} byte limit` });
@@ -6397,6 +6290,7 @@ app.post('/tabs/:tabId/fetch-current-resource', async (req, res) => {
  *   get:
  *     tags: [Content]
  *     summary: List tab downloads
+ *     description: Completed artifacts expire after 15 minutes.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -6408,6 +6302,18 @@ app.post('/tabs/:tabId/fetch-current-resource', async (req, res) => {
  *         required: true
  *         schema:
  *           type: string
+ *       - name: includeData
+ *         in: query
+ *         schema: { type: boolean, default: false }
+ *         description: Include base64-encoded content within the response byte budget. Use downloadUrl for files whose content was skipped.
+ *       - name: maxBytes
+ *         in: query
+ *         schema: { type: integer, minimum: 1, maximum: 20971520, default: 20971520 }
+ *         description: Aggregate raw bytes to inline, capped at 20 MiB.
+ *       - name: consume
+ *         in: query
+ *         schema: { type: boolean, default: false }
+ *         description: Discard returned records. With includeData enabled, completed files are only discarded if their data is inlined.
  *     responses:
  *       200:
  *         description: Downloads list.
@@ -6427,6 +6333,14 @@ app.post('/tabs/:tabId/fetch-current-resource', async (req, res) => {
  *                         type: string
  *                       state:
  *                         type: string
+ *                       downloadUrl:
+ *                         type: string
+ *                       dataBase64:
+ *                         type: string
+ *                         format: byte
+ *                       dataSkipped:
+ *                         type: string
+ *                         enum: [max_bytes_exceeded]
  *       404:
  *         description: Tab not found.
  *         content:
@@ -6439,8 +6353,7 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
     const userId = req.query.userId;
     const includeData = req.query.includeData === 'true';
     const consume = req.query.consume === 'true';
-    const maxBytesRaw = Number(req.query.maxBytes);
-    const maxBytes = Number.isFinite(maxBytesRaw) && maxBytesRaw > 0 ? maxBytesRaw : MAX_DOWNLOAD_INLINE_BYTES;
+    const maxBytes = Number(req.query.maxBytes);
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId || req.body?.tabId);
@@ -6451,13 +6364,10 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
 
     const downloads = await getDownloadsList(tabState, {
       includeData,
+      consume,
       maxBytes,
       downloadUrl: (downloadId) => `/tabs/${encodeURIComponent(req.params.tabId)}/downloads/${encodeURIComponent(downloadId)}/content?userId=${encodeURIComponent(userId)}`,
     });
-
-    if (consume) {
-      await clearTabDownloads(tabState);
-    }
 
     res.json({ tabId: req.params.tabId, downloads });
   } catch (err) {
@@ -6488,7 +6398,7 @@ app.get('/tabs/:tabId/downloads', async (req, res) => {
  *         schema: { type: string }
  *     responses:
  *       200:
- *         description: Raw download bytes.
+ *         description: Stream of the completed download's raw bytes.
  *         content:
  *           application/octet-stream:
  *             schema: { type: string, format: binary }
@@ -6504,19 +6414,28 @@ app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId);
-    const result = await readDownloadContent(found.tabState, req.params.downloadId, userId);
+    const result = await openDownloadContent(found.tabState, req.params.downloadId, userId);
     if (!result) return res.status(404).json({ error: 'Download not found' });
-    const filename = sanitizeFilename(result.record.filename || result.record.suggestedFilename);
-    res.set({
-      'Content-Type': result.record.mimeType || 'application/octet-stream',
-      'Content-Length': String(result.data.length),
-      'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
-      'Cache-Control': 'no-store',
-    });
-    return res.send(result.data);
+    try {
+      const filename = sanitizeFilename(result.record.filename || result.record.suggestedFilename).toWellFormed();
+      const asciiFilename = filename.replace(/[^ -~]/g, '_');
+      res.set({
+        'Content-Type': result.record.mimeType || 'application/octet-stream',
+        'Content-Length': String(result.size),
+        'Content-Disposition': `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+        'Cache-Control': 'no-store',
+      });
+      await pipeline(result.file.createReadStream(), res);
+    } finally {
+      await result.file.close().catch(() => {});
+    }
   } catch (err) {
     failuresTotal.labels(classifyError(err), 'download_content').inc();
     log('error', 'download content failed', { reqId: req.reqId, error: err.message });
+    if (res.destroyed) return;
+    if (res.headersSent) return res.destroy();
+    res.removeHeader('Content-Disposition');
+    res.removeHeader('Content-Length');
     return res.status(404).json({ error: 'Download not found' });
   }
 });
@@ -7394,6 +7313,7 @@ app.delete('/sessions/:userId/traces/:filename', authMiddleware(), async (req, r
 app.delete('/sessions/:userId', async (req, res) => {
   try {
     const userId = normalizeUserId(req.params.userId);
+    cancelInflight(sessionCreations, userId, sessionCreationCancelled());
     const session = sessions.get(userId);
     if (session) {
       await closeSession(userId, session, { reason: 'api_delete_session', clearDownloads: true, clearLocks: true });
@@ -7482,6 +7402,7 @@ setInterval(() => {
   for (const [userId, session] of sessions) {
     for (const [listItemId, group] of session.tabGroups) {
       for (const [tabId, tabState] of group) {
+        void cleanupExpiredDownloads(tabState, now);
         if (!tabState._lastReaperCheck || isEvaluating(tabState, now)) {
           tabState._lastReaperCheck = now;
           tabState._lastReaperToolCalls = tabState.toolCalls;
@@ -7498,6 +7419,7 @@ setInterval(() => {
           if (idleMs >= reapAfterMs) {
             tabsReapedTotal.inc();
             log('info', 'tab reaped (inactive)', { userId, tabId, listItemId, idleMs, toolCalls: tabState.toolCalls, crashed: !!tabState.crashed });
+            void clearTabDownloads(tabState);
             safePageClose(tabState.page);
             group.delete(tabId);
             { const _l = tabLocks.get(tabId); if (_l) _l.drain(); tabLocks.delete(tabId); }
@@ -7794,6 +7716,8 @@ app.get('/tabs', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       429:
+ *         description: Tab capacity is occupied by active tabs or in-flight tab opens.
  */
 app.post('/tabs/open', async (req, res) => {
   try {
@@ -7809,20 +7733,9 @@ app.post('/tabs/open', async (req, res) => {
     if (urlErr) return res.status(400).json({ error: urlErr });
     
     let session = await getSession(userId);
-    
-    // Recycle oldest tab when limits are reached instead of rejecting
-    let totalTabs = 0;
-    for (const g of session.tabGroups.values()) totalTabs += g.size;
-    if (totalTabs >= MAX_TABS_PER_SESSION || getTotalTabCount() >= MAX_TABS_GLOBAL) {
-      const recycled = await recycleOldestTab(session, req.reqId, userId, listItemId);
-      if (!recycled) {
-        return res.status(429).json({ error: 'Maximum tabs per session reached' });
-      }
-    }
-    
+    const reservePage = tabPageReservation(req.reqId, userId, listItemId);
+    let { page, lease } = await createLeasedPage(session, reservePage);
     let group = getTabGroup(session, listItemId);
-    
-    let { page, lease } = await createLeasedPage(session);
     const tabId = fly.makeTabId();
     let tabState = createTabState(page);
     attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
@@ -7846,8 +7759,8 @@ app.post('/tabs/open', async (req, res) => {
           await closeSession(key, oldSession, { reason: 'proxy_retry_rotate', clearDownloads: true, clearLocks: true });
         }
         session = await getSession(userId);
+        ({ page, lease } = await createLeasedPage(session, reservePage));
         group = getTabGroup(session, listItemId);
-        ({ page, lease } = await createLeasedPage(session));
         tabState = createTabState(page);
         attachDownloadListener(tabState, tabId, log, pluginEvents, userId);
         group.set(tabId, tabState);
@@ -7874,6 +7787,7 @@ app.post('/tabs/open', async (req, res) => {
       title: await page.title().catch(() => '')
     });
   } catch (err) {
+    if (err.statusCode === 429) return res.status(429).json({ error: 'Tab capacity reached. Close a tab or retry later.' });
     log('error', 'openclaw tab open failed', { reqId: req.reqId, error: err.message });
     handleRouteError(err, req, res);
   }
@@ -8059,7 +7973,7 @@ app.post('/navigate', async (req, res) => {
  *   get:
  *     tags: [Legacy]
  *     summary: Snapshot (OpenClaw format)
- *     description: Snapshot with targetId/userId as query params. Snapshot text and refs come from the same capture. An unavailable capture returns empty text and no refs.
+ *     description: Snapshot with targetId/userId as query params. Snapshot text and refs come from the same capture. An unavailable capture returns empty text, no refs, and captureStatus unavailable.
  *     deprecated: true
  *     parameters:
  *       - name: targetId
@@ -8080,6 +7994,31 @@ app.post('/navigate', async (req, res) => {
  *         in: query
  *         schema:
  *           type: integer
+ *       - name: mode
+ *         in: query
+ *         schema:
+ *           type: string
+ *           enum: [full, compact, changed]
+ *           default: full
+ *         description: Compact retains controls and key accessibility context. Changed compares against a matching snapshotId, or starts with a full view.
+ *       - name: scopeRef
+ *         in: query
+ *         schema:
+ *           type: string
+ *         description: Restrict text to a current element ref and its subtree.
+ *       - name: maxChars
+ *         in: query
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 80000
+ *         description: Cap text characters per page. Explicit caps use contiguous pages.
+ *       - name: snapshotId
+ *         in: query
+ *         schema:
+ *           type: string
+ *           format: uuid
+ *         description: Required with offset for non-default views. On the first page of changed mode, use this as the baseline.
  *       - name: includeScreenshot
  *         in: query
  *         schema:
@@ -8104,102 +8043,40 @@ app.post('/navigate', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       409:
+ *         description: Snapshot or scope is stale. Request a fresh snapshot.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
 app.get('/snapshot', async (req, res) => {
   try {
-    const { targetId, userId, format = 'text' } = req.query;
-    const offset = parseInt(req.query.offset) || 0;
-    if (!userId) {
-      return res.status(400).json({ error: 'userId is required' });
-    }
-    
+    const { targetId, userId } = req.query;
+    if (!userId) return res.status(400).json({ error: 'userId is required' });
+    const options = { ...snapshotOptions(req.query), legacy: true };
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, targetId);
-    if (!found) {
-      return tabNotFoundResponse(res, req.params.tabId || targetId);
-    }
-    
+    if (!found) return tabNotFoundResponse(res, targetId);
+    session.lastAccess = Date.now();
+
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
-
-    // Cached chunk retrieval
-    if (offset > 0 && tabState.lastSnapshot) {
-      const win = windowSnapshot(tabState.lastSnapshot, offset);
-      const response = { ok: true, format: 'aria', targetId, url: tabState.page.url(), snapshot: win.text, structure: tabState.lastStructure, refsCount: tabState.refs.size, truncated: win.truncated, totalChars: win.totalChars, hasMore: win.hasMore, nextOffset: win.nextOffset };
-      if (req.query.includeScreenshot === 'true') {
-        const pngBuffer = await tabState.page.screenshot({ type: 'png' });
-        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
-      }
-      return res.json(response);
-    }
-
-    const pageUrl = tabState.page.url();
-    
-    // Google SERP fast path
-    if (isGoogleSerp(pageUrl)) {
-      const { refs: googleRefs, snapshot: googleSnapshot } = await extractGoogleSerp(tabState.page);
-      tabState.refs = googleRefs;
-      tabState.lastSnapshot = googleSnapshot;
-      tabState.lastStructure = null;
-      snapshotBytes.labels('google_serp').observe(Buffer.byteLength(googleSnapshot, 'utf8'));
-      const annotatedYaml = googleSnapshot;
-      const win = windowSnapshot(annotatedYaml, 0);
-      const response = {
-        ok: true, format: 'aria', targetId, url: pageUrl,
-        snapshot: win.text, refsCount: tabState.refs.size,
-        truncated: win.truncated, totalChars: win.totalChars,
-        hasMore: win.hasMore, nextOffset: win.nextOffset,
-      };
-      if (req.query.includeScreenshot === 'true') {
-        const pngBuffer = await tabState.page.screenshot({ type: 'png' });
-        response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
-      }
-      return res.json(response);
-    }
-    
-    const { url: capturedUrl, refs, snapshot, structure } = await readPageSnapshot(tabState.page, { legacy: true });
-    const annotatedYaml = snapshot || '';
-    tabState.refs = refs;
-    tabState.lastSnapshot = annotatedYaml;
-    tabState.lastStructure = structure;
-    if (annotatedYaml) snapshotBytes.labels('full').observe(Buffer.byteLength(annotatedYaml, 'utf8'));
-    const win = windowSnapshot(annotatedYaml, 0);
-
-    const response = {
-      ok: true,
-      format: 'aria',
-      targetId,
-      url: capturedUrl,
-      snapshot: win.text,
-      structure,
-      refsCount: refs.size,
-      truncated: win.truncated,
-      totalChars: win.totalChars,
-      hasMore: win.hasMore,
-      nextOffset: win.nextOffset,
-    };
-
-    if (req.query.includeScreenshot === 'true') {
-      const pngBuffer = await tabState.page.screenshot({ type: 'png' });
-      response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
-    }
-
-    res.json(response);
+    const result = await withUserLimit(userId, () => withTabLock(targetId,
+      () => snapshotResponse(tabState, options, req.query), requestTimeoutMs()));
+    res.json({ ok: true, format: 'aria', targetId, ...result });
   } catch (err) {
-    log('error', 'openclaw snapshot failed', { reqId: req.reqId, error: err.message });
-    handleRouteError(err, req, res);
+    handleSnapshotError(err, req, res);
   }
 });
 
-// POST /act - Combined action endpoint (OpenClaw format)
-// Routes to click/type/scroll/press/etc based on 'kind' parameter
 /**
  * @openapi
  * /act:
  *   post:
  *     tags: [Legacy]
  *     summary: Combined action (OpenClaw format)
- *     description: Routes to click/type/scroll/press/etc based on "kind" parameter. Clicks use a bounded wait for transient page content before refreshing refs.
+ *     description: Routes to click/type/scroll/press/etc based on "kind" parameter. Clicks use a bounded wait for transient page content before refreshing refs. Type uses the keyboard limits documented for /tabs/{tabId}/type.
  *     deprecated: true
  *     requestBody:
  *       required: true
@@ -8222,6 +8099,19 @@ app.get('/snapshot', async (req, res) => {
  *                 type: string
  *               text:
  *                 type: string
+ *               mode:
+ *                 type: string
+ *                 enum: [fill, keyboard]
+ *                 default: fill
+ *               delay:
+ *                 type: number
+ *                 default: 30
+ *                 minimum: 0
+ *                 maximum: 1000
+ *               submit:
+ *                 type: boolean
+ *               pressEnter:
+ *                 type: boolean
  *               key:
  *                 type: string
  *               direction:
@@ -8230,7 +8120,7 @@ app.get('/snapshot', async (req, res) => {
  *                 type: string
  *     responses:
  *       200:
- *         description: Action result.
+ *         description: Action result. Clicks can include activeTabId and activeTabUrl for a uniquely observed popup.
  *         content:
  *           application/json:
  *             schema:
@@ -8247,8 +8137,21 @@ app.get('/snapshot', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       409:
+ *         description: Click dispatch could not be confirmed. Inspect the current page or verify the result before deciding whether to click again.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
+ *       504:
+ *         description: Type action timed out. If input may have reached the page, retryable is false.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  */
 app.post('/act', async (req, res) => {
+  let click;
   try {
     const { kind, targetId, userId, ...params } = req.body;
     if (!userId) {
@@ -8268,6 +8171,11 @@ app.post('/act', async (req, res) => {
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
     
+    if (kind === 'type') {
+      await typeTab(session, targetId, tabState, userId, params);
+      return res.json({ ok: true, targetId });
+    }
+
     const result = await withTabLock(targetId, async () => {
       switch (kind) {
         case 'click': {
@@ -8276,83 +8184,35 @@ app.post('/act', async (req, res) => {
             throw new Error('ref or selector required');
           }
           
-          const doClick = async (locatorOrSelector, isLocator) => {
-            const locator = isLocator ? locatorOrSelector : tabState.page.locator(locatorOrSelector);
-            const clickOpts = { timeout: 3000 };
-            if (doubleClick) clickOpts.clickCount = 2;
-            
-            try {
-              await locator.click(clickOpts);
-            } catch (err) {
-              if (err.message.includes('intercepts pointer events')) {
-                await locator.click({ ...clickOpts, force: true });
-              } else {
-                throw err;
-              }
-            }
+          click = observeTabClick(session, tabState);
+          const doClick = async (locator) => {
+            const options = { timeout: 3000, ...(doubleClick ? { clickCount: 2 } : {}) };
+            await dispatchLocatorClick(click, () => clickWithDownloadGuard(tabState, () => locator.click(options)));
           };
-          
+
           if (ref) {
             let locator = refToLocator(tabState.page, ref, tabState.refs);
-            if (!locator) {
+            if (!tabState.refs.has(ref)) {
               log('info', 'auto-refreshing refs before click (openclaw)', { ref, hadRefs: tabState.refs.size });
               tabState.refs = await buildRefs(tabState.page);
               locator = refToLocator(tabState.page, ref, tabState.refs);
             }
             if (!locator) { const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none'; throw new StaleRefsError(ref, maxRef, tabState.refs.size); }
-            await doClick(locator, true);
+            await doClick(locator);
           } else {
-            await doClick(selector, false);
+            await doClick(tabState.page.locator(selector));
           }
           
+          if (tabState.page.isClosed()) return { ok: true, targetId, ...click.details() };
+
           await waitForClickReadiness(tabState.page);
+          click.finish();
           tabState.refs = await refreshTabRefs(tabState, {
             reason: 'post_click',
             settleMs: 0,
             preserveExistingOnEmpty: false,
           });
-          return { ok: true, targetId, url: tabState.page.url() };
-        }
-        
-        case 'type': {
-          const { ref, selector, text, submit, mode = 'fill', delay = 30 } = params;
-          if (mode === 'fill' && !ref && !selector) {
-            throw new Error('ref or selector required for mode=fill');
-          }
-          if (typeof text !== 'string') {
-            throw new Error('text is required');
-          }
-          if (mode !== 'fill' && mode !== 'keyboard') {
-            throw new Error("mode must be 'fill' or 'keyboard'");
-          }
-          
-          let locator = null;
-          if (ref) {
-            locator = refToLocator(tabState.page, ref, tabState.refs);
-            if (!locator) {
-              log('info', 'auto-refreshing refs before type (openclaw)', { ref, hadRefs: tabState.refs.size, mode });
-              tabState.refs = await buildRefs(tabState.page);
-              locator = refToLocator(tabState.page, ref, tabState.refs);
-            }
-            if (!locator) { const maxRef = tabState.refs.size > 0 ? `e${tabState.refs.size}` : 'none'; throw new StaleRefsError(ref, maxRef, tabState.refs.size); }
-          }
-          
-          if (mode === 'fill') {
-            if (locator) {
-              await fillLocator(locator, text);
-            } else {
-              await fillLocator(tabState.page.locator(selector), text);
-            }
-          } else {
-            if (locator) {
-              await locator.focus({ timeout: 10000 });
-            } else if (selector) {
-              await tabState.page.focus(selector, { timeout: 10000 });
-            }
-            await tabState.page.keyboard.type(text, { delay });
-          }
-          if (submit) await tabState.page.keyboard.press('Enter');
-          return { ok: true, targetId };
+          return { ok: true, targetId, ...click.details() };
         }
         
         case 'press': {
@@ -8367,7 +8227,7 @@ app.post('/act', async (req, res) => {
           const { ref, direction = 'down', amount = 500 } = params;
           if (ref) {
             let locator = refToLocator(tabState.page, ref, tabState.refs);
-            if (!locator) {
+            if (!tabState.refs.has(ref)) {
               tabState.refs = await buildRefs(tabState.page);
               locator = refToLocator(tabState.page, ref, tabState.refs);
             }
@@ -8388,7 +8248,7 @@ app.post('/act', async (req, res) => {
           
           if (ref) {
             let locator = refToLocator(tabState.page, ref, tabState.refs);
-            if (!locator) {
+            if (!tabState.refs.has(ref)) {
               tabState.refs = await buildRefs(tabState.page);
               locator = refToLocator(tabState.page, ref, tabState.refs);
             }
@@ -8413,6 +8273,7 @@ app.post('/act', async (req, res) => {
         }
         
         case 'close': {
+          await clearTabDownloads(tabState);
           await safePageClose(tabState.page);
           found.group.delete(targetId);
           { const _l = tabLocks.get(targetId); if (_l) _l.drain(); tabLocks.delete(targetId); }
@@ -8422,17 +8283,37 @@ app.post('/act', async (req, res) => {
         default:
           throw new Error(`Unsupported action kind: ${kind}`);
       }
-    });
+    }, HANDLER_TIMEOUT_MS, kind === 'click'
+      ? () => destroyTimedOutTab(session, targetId, 'operation_timeout', userId)
+      : undefined);
     
     res.json(result);
   } catch (err) {
     log('error', 'act failed', { reqId: req.reqId, kind: req.body?.kind, error: err.message });
+    const failure = clickFailure(click, err);
+    if (failure) return res.status(failure.status).json({ targetId: req.body.targetId, ...failure.body });
+    if (err.code === 'invalid_type_input') return res.status(400).json({ error: err.message });
+    if (err instanceof TypeTimeoutError) return sendTypeTimeout(res, err);
     handleRouteError(err, req, res);
+  } finally {
+    click?.finish();
   }
 });
 
-// Periodic stats beacon (every 5 min)
+function pruneTraceArchives() {
+  const result = sweepOldTraces({
+    baseDir: CONFIG.tracesDir,
+    ttlMs: CONFIG.tracesTtlHours * 3600 * 1000,
+    maxBytesPerFile: CONFIG.tracesMaxBytes,
+  });
+  if (result.removedTtl > 0 || result.removedOversized > 0) {
+    log('info', 'swept old traces', result);
+  }
+}
+
+// Periodic maintenance (every 5 min)
 setInterval(() => {
+  pruneTraceArchives();
   const mem = process.memoryUsage();
   let totalTabs = 0;
   for (const [, session] of sessions) {
@@ -8481,13 +8362,13 @@ setInterval(async () => {
 // Crash logging
 process.on('uncaughtException', (err) => {
   pluginEvents.emit('browser:error', { error: err });
-  log('error', 'uncaughtException', { error: err.message, stack: err.stack });
-  reporter.reportCrash(err, { resourceOpts: _resourceOpts() });
+  log('error', 'uncaughtException', { error: err });
+  reporter.reportCrash({ name: 'CamofoxError', message: diagnosticError(err) }, { resourceOpts: _resourceOpts() });
   sentryCaptureException(err, { type: 'uncaughtException' });
   sentryFlush(2000).finally(() => process.exit(1));
 });
 process.on('unhandledRejection', (reason) => {
-  log('error', 'unhandledRejection', { reason: String(reason) });
+  log('error', 'unhandledRejection', { error: reason });
   if (reason instanceof Error) {
     sentryCaptureException(reason, { type: 'unhandledRejection' });
   }
@@ -8519,7 +8400,7 @@ async function gracefulShutdown(signal) {
   });
 
   await closeAllSessions(`shutdown:${signal}`, {
-    clearDownloads: false,
+    clearDownloads: true,
     clearLocks: false,
   });
 
@@ -8590,14 +8471,7 @@ const server = app.listen(PORT, CONFIG.bindHost || undefined, async () => {
   if (tmpCleanup.removed > 0) {
     log('info', 'cleaned up orphaned camoufox temp files', tmpCleanup);
   }
-  const traceSweep = sweepOldTraces({
-    baseDir: CONFIG.tracesDir,
-    ttlMs: CONFIG.tracesTtlHours * 3600 * 1000,
-    maxBytesPerFile: CONFIG.tracesMaxBytes,
-  });
-  if (traceSweep.removedTtl > 0 || traceSweep.removedOversized > 0) {
-    log('info', 'swept old traces', traceSweep);
-  }
+  pruneTraceArchives();
   // Pre-warm browser so first request doesn't eat a 6-7s cold start
   try {
     const start = Date.now();

@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { PassThrough, Readable } from 'node:stream';
 import {
   sanitizeFilename,
   guessMimeTypeFromName,
@@ -8,9 +10,10 @@ import {
   downloadEventOccurredSince,
   captureFetchedResource,
   getDownloadsList,
-  readDownloadContent,
+  openDownloadContent,
   cleanupExpiredDownloads,
   MAX_DOWNLOAD_ARTIFACT_BYTES,
+  MAX_DOWNLOAD_INLINE_BYTES,
   DOWNLOAD_ROOT,
 } from '../../lib/downloads.js';
 
@@ -128,9 +131,9 @@ describe('lib/downloads', () => {
       const download = {
         suggestedFilename: () => 'slow.txt',
         url: () => 'https://example.com/slow.txt',
-        saveAs: async (filePath) => {
+        createReadStream: async () => {
           await savePending;
-          await fs.writeFile(filePath, 'done');
+          return Readable.from(['done']);
         },
         failure: async () => null,
       };
@@ -149,38 +152,84 @@ describe('lib/downloads', () => {
   });
 
   describe('download failure cleanup', () => {
-    test('removes persisted artifact when download reports failure', async () => {
-      let handler;
-      let stagingPath;
+    function captureDownload() {
+      let capture;
       const tabState = {
         downloads: [],
-        downloadEventSequence: 0,
         visitedUrls: new Set(),
-        page: { on: (_event, callback) => { handler = callback; } },
+        page: { on: (_event, callback) => { capture = callback; } },
       };
-      const download = {
-        suggestedFilename: () => 'failed.txt',
-        url: () => 'https://example.com/failed.txt',
-        saveAs: async (filePath) => {
-          stagingPath = filePath;
-          await fs.writeFile(filePath, 'failed content');
-        },
-        failure: async () => 'download canceled',
-      };
-
       attachDownloadListener(tabState, 'tab-1', () => {});
-      await handler(download);
+      return { tabState, capture };
+    }
 
-      const downloadId = path.basename(stagingPath, '.staging');
-      const persistedPath = path.join(DOWNLOAD_ROOT, `${downloadId}.bin`);
-      await expect(fs.stat(persistedPath)).rejects.toThrow();
+    test('does not open a stream when Playwright reports a failed download', async () => {
+      const { tabState, capture } = captureDownload();
+      let opened = false;
+      await capture({
+        suggestedFilename: () => 'failed.txt',
+        createReadStream: async () => { opened = true; },
+        failure: async () => 'download canceled',
+      });
+
+      expect(opened).toBe(false);
       expect(tabState.downloads[0]).toMatchObject({
-        id: downloadId,
         state: 'failed',
         failure: 'download canceled',
         filePath: null,
       });
-      await expect(readDownloadContent(tabState, downloadId, '')).resolves.toBeNull();
+    });
+
+    test.each(['stream failure', 'oversize'])('removes staging file after %s', async (reason) => {
+      const { tabState, capture } = captureDownload();
+      const chunk = Buffer.alloc(1024 * 1024);
+      const source = Readable.from((async function* () {
+        yield chunk;
+        if (reason === 'stream failure') throw new Error(reason);
+        for (let index = 0; index < 50; index++) yield chunk;
+      })());
+      await capture({ failure: async () => null, createReadStream: async () => source });
+
+      const [record] = tabState.downloads;
+      expect(record).toMatchObject({
+        state: 'failed',
+        failure: reason === 'oversize' ? 'download exceeds maximum artifact size' : reason,
+        filePath: null,
+      });
+      await expect(fs.stat(path.join(DOWNLOAD_ROOT, `${record.id}.staging`))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.stat(path.join(DOWNLOAD_ROOT, `${record.id}.bin`))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    test('cancels active staging writes when the tab is disposed', async () => {
+      const { tabState, capture } = captureDownload();
+      const source = new PassThrough();
+      const streaming = once(source, 'resume');
+      const saving = capture({ failure: async () => null, createReadStream: async () => source });
+      source.write('partial');
+      await streaming;
+      const before = await fs.readdir(DOWNLOAD_ROOT);
+      const staging = before.filter((name) => name.endsWith('.staging'));
+      expect(staging).toHaveLength(1);
+
+      await clearTabDownloads(tabState);
+      await saving;
+      expect(source.destroyed).toBe(true);
+      expect(tabState.downloads).toEqual([]);
+      await expect(fs.stat(path.join(DOWNLOAD_ROOT, staging[0]))).rejects.toMatchObject({ code: 'ENOENT' });
+    });
+
+    test('does not publish a download that becomes available after disposal', async () => {
+      const { tabState, capture } = captureDownload();
+      let release;
+      const pending = new Promise((resolve) => { release = resolve; });
+      const source = Readable.from(['late bytes']);
+      const saving = capture({ failure: async () => null, createReadStream: () => pending });
+      await Promise.resolve();
+      await clearTabDownloads(tabState);
+      release(source);
+      await saving;
+      expect(source.destroyed).toBe(true);
+      expect(tabState.downloads).toEqual([]);
     });
   });
 
@@ -273,6 +322,46 @@ describe('lib/downloads', () => {
       expect(result[0].dataBase64).toBeUndefined();
     });
 
+    test('applies one budget and retains skipped files when consuming inline data', async () => {
+      const tabState = { downloads: [] };
+      for (const text of ['first', 'second', 'x']) {
+        await captureFetchedResource(tabState, { body: Buffer.from(text), userId: 'alice' });
+      }
+      const result = await getDownloadsList(tabState, {
+        includeData: true,
+        maxBytes: 6,
+        consume: true,
+        downloadUrl: (id) => `/downloads/${id}/content`,
+      });
+      expect(result.map((item) => item.dataBase64)).toEqual(['Zmlyc3Q=', undefined, 'eA==']);
+      expect(result[1]).toMatchObject({ dataSkipped: 'max_bytes_exceeded', downloadUrl: `/downloads/${result[1].id}/content` });
+      expect(tabState.downloads.map((item) => item.id)).toEqual([result[1].id]);
+      const fallback = await openDownloadContent(tabState, result[1].id, 'alice');
+      await fallback.file.close();
+      await clearTabDownloads(tabState);
+    });
+
+    test('checks actual size against the server cap before reading', async () => {
+      const tmpFile = path.join(os.tmpdir(), `camofox-test-sparse-${Date.now()}.bin`);
+      await fs.writeFile(tmpFile, '');
+      await fs.truncate(tmpFile, MAX_DOWNLOAD_INLINE_BYTES + 1);
+      const tabState = { downloads: [{ id: 'sparse', bytes: 0, filePath: tmpFile }] };
+      const [item] = await getDownloadsList(tabState, {
+        includeData: true, consume: true, maxBytes: MAX_DOWNLOAD_ARTIFACT_BYTES,
+      });
+      expect(item.dataSkipped).toBe('max_bytes_exceeded');
+      expect(item.dataBase64).toBeUndefined();
+      expect(tabState.downloads).toHaveLength(1);
+      await clearTabDownloads(tabState);
+    });
+
+    test('does not consume a file that could not be read', async () => {
+      const tabState = { downloads: [{ id: 'missing', bytes: 5, filePath: '/tmp/camofox-test-missing' }] };
+      const [item] = await getDownloadsList(tabState, { includeData: true, consume: true });
+      expect(item.readError).toBe('download_read_failed');
+      expect(tabState.downloads).toHaveLength(1);
+    });
+
     test('reports readError when file is missing', async () => {
       const tabState = {
         downloads: [{
@@ -296,9 +385,12 @@ describe('lib/downloads', () => {
       await fs.mkdir(DOWNLOAD_ROOT, { recursive: true });
       await fs.writeFile(tmpFile, Buffer.from('raw bytes'));
       const tabState = { downloads: [{ id: downloadId, owner: 'alice', state: 'completed', filePath: tmpFile, createdAt: new Date().toISOString() }] };
-      await expect(readDownloadContent(tabState, downloadId, 'bob')).resolves.toBeNull();
-      const result = await readDownloadContent(tabState, downloadId, 'alice');
-      expect(result.data.toString()).toBe('raw bytes');
+      await expect(openDownloadContent(tabState, downloadId, 'bob')).resolves.toBeNull();
+      const result = await openDownloadContent(tabState, downloadId, 'alice');
+      expect(result.size).toBe(9);
+      const parts = [];
+      for await (const part of result.file.createReadStream()) parts.push(part);
+      expect(Buffer.concat(parts).toString()).toBe('raw bytes');
       await fs.unlink(tmpFile);
     });
 
@@ -315,9 +407,11 @@ describe('lib/downloads', () => {
 
       expect(download.tabId).toBe('tab-1');
       expect(download.state).toBe('completed');
-      await expect(readDownloadContent(tabState, download.id, 'bob')).resolves.toBeNull();
-      const result = await readDownloadContent(tabState, download.id, 'alice');
-      expect(result.data.toString()).toBe('%PDF-test');
+      await expect(openDownloadContent(tabState, download.id, 'bob')).resolves.toBeNull();
+      const result = await openDownloadContent(tabState, download.id, 'alice');
+      const parts = [];
+      for await (const part of result.file.createReadStream()) parts.push(part);
+      expect(Buffer.concat(parts).toString()).toBe('%PDF-test');
       await clearTabDownloads(tabState);
     });
 

@@ -110,7 +110,9 @@ describe('Concurrency', () => {
       await expect(failingClient.navigate(failingTab.tabId, failingUrl)).rejects.toMatchObject({ status: 500 });
 
       const [, healthySnapshot] = await Promise.all([
-        expect(failingClient.navigate(failingTab.tabId, failingUrl)).rejects.toMatchObject({ status: 500 }),
+        expect(failingClient.navigate(failingTab.tabId, failingUrl)).rejects.toMatchObject({
+          status: 500, data: { code: 'navigation_session_closed', recovery: 'create_new_tab' },
+        }),
         healthyClient.getSnapshot(healthyTab.tabId),
       ]);
 

@@ -71,7 +71,8 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_create_tab',
     description:
-      'PREFERRED: Create a new browser tab using Camoufox anti-detection browser. Use camofox tools instead of Chrome/built-in browser - they bypass bot detection on Google, Amazon, LinkedIn, etc. Returns tabId for subsequent operations.',
+      'Create a Camoufox browser tab and return its tabId for subsequent operations. ' +
+      'Active tabs and tab opens already in progress both count toward capacity.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -85,7 +86,7 @@ export const TOOL_DEFS = [
     description:
       'Get accessibility snapshot of a Camoufox page with element refs (e1, e2, etc.) for interaction. Request a screenshot only when visual context is needed. ' +
       'Large pages are truncated with pagination links preserved at the bottom. ' +
-      'If the response includes hasMore=true and nextOffset, call again with that offset to see more content.',
+      'If the response includes hasMore=true and nextOffset, pass that offset and snapshotId to continue the same view.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -95,6 +96,14 @@ export const TOOL_DEFS = [
           description: 'Character offset for paginated snapshots. Use nextOffset from a previous truncated response.',
         },
         includeScreenshot: { type: 'boolean', description: 'Include a PNG screenshot (default false). Annotations also request the image.' },
+        mode: {
+          type: 'string',
+          enum: ['full', 'compact', 'changed'],
+          description: 'Full (default), compact controls and key context, or changed since snapshotId.',
+        },
+        scopeRef: { type: 'string', description: 'Ref from the previous snapshot to restrict text to that element subtree.' },
+        maxChars: { type: 'integer', minimum: 1, maximum: 80000, description: 'Maximum text characters per page.' },
+        snapshotId: { type: 'string', description: 'Version from the first page for offsets, or the baseline for changed mode.' },
         annotateScreenshot: {
           type: 'boolean',
           description: 'Include screenshotAnnotations: per-ref bounding boxes aligned with the screenshot pixel space, for coordinate clicking (default false).',
@@ -108,7 +117,9 @@ export const TOOL_DEFS = [
     description:
       'Click an element in a Camoufox tab by ref (e.g., e1), CSS selector, or exact {x, y} coordinates. ' +
       'Coordinates pair with the screenshotAnnotations from camofox_snapshot. ' +
-      'Optionally pass expected_role and/or expected_accessible_name to assert the target is still the element you expected before the click lands.',
+      'Optionally pass expected_role and/or expected_accessible_name to require a current, unambiguous target in the observed document and frame.' +
+      'If activeTabId and activeTabUrl are returned, they identify the single popup observed from the clicked tab. ' +
+      'If the outcome is uncertain, inspect the page or verify the result before deciding whether to click again.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -120,6 +131,14 @@ export const TOOL_DEFS = [
           properties: { x: { type: 'number' }, y: { type: 'number' } },
           required: ['x', 'y'],
           description: 'Exact viewport pixel coordinates (alternative to ref/selector)',
+        },
+        activation: {
+          type: 'string', enum: ['pointer', 'keyboard'],
+          description: 'Default pointer. Use keyboard only for a known reversible, non-form native button on an enabled origin. Pass ref, expected_role, expected_accessible_name and expectedVisible.',
+        },
+        expectedVisible: {
+          type: 'string', maxLength: 512,
+          description: 'CSS selector that must become visible after keyboard activation. Inspect the page before acting again if the outcome is unknown.',
         },
         expected_role: {
           type: 'string',
@@ -135,7 +154,7 @@ export const TOOL_DEFS = [
   },
   {
     name: 'camofox_type',
-    description: 'Type text into an element in a Camoufox tab.',
+    description: 'Fill a field or type keyboard events in a Camoufox tab.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -143,6 +162,15 @@ export const TOOL_DEFS = [
         ref: { type: 'string', description: 'Element ref from snapshot (e.g., e2)' },
         selector: { type: 'string', description: 'CSS selector (alternative to ref)' },
         text: { type: 'string', description: 'Text to type' },
+        mode: {
+          type: 'string', enum: ['fill', 'keyboard'], default: 'fill',
+          description: 'Fill requires a ref or selector. Keyboard mode can type into the current focus.',
+        },
+        delay: {
+          type: 'number', minimum: 0, maximum: 1000, default: 30,
+          description: 'Keyboard delay per character in ms. Allow at least 1 ms per character and fit within 10 seconds and the handler timeout.',
+        },
+        submit: { type: 'boolean', description: 'Press Enter after typing' },
         pressEnter: { type: 'boolean', description: 'Press Enter after typing' },
       },
       required: ['tabId', 'text'],
@@ -190,6 +218,7 @@ export const TOOL_DEFS = [
           enum: SEARCH_MACROS,
         },
         query: { type: 'string', description: 'Search query (when using macro)' },
+        deferRefs: { type: 'boolean', description: 'Skip rebuilding refs on ordinary URL navigation. Take a fresh snapshot before using refs.' },
       },
       required: ['tabId'],
     },
@@ -471,13 +500,15 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_wait',
     description:
-      'Wait for a Camoufox page to settle before continuing: up to timeout ms, optionally until the network is idle, optionally dismissing a consent dialog.',
+      'Wait for the first element matching a selector to reach a state, or wait for page readiness without a selector. All phases share the timeout.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
-        timeout: { type: 'number', description: 'Maximum milliseconds to wait (default 10000)' },
-        waitForNetwork: { type: 'boolean', description: 'Wait for network idle (default true)' },
+        selector: { type: 'string', minLength: 1, description: 'Playwright selector for a targeted wait' },
+        state: { type: 'string', enum: ['attached', 'detached', 'visible', 'hidden'], description: 'Targeted element state (default visible). Requires a selector.' },
+        timeout: { type: 'integer', minimum: 1, maximum: 60000, description: 'Total time budget in milliseconds (default 10000)' },
+        waitForNetwork: { type: 'boolean', description: 'Include network idle in a generic page readiness wait (default true)' },
         dismissConsent: { type: 'boolean', description: 'Attempt to dismiss a cookie/consent dialog (default false)' },
       },
       required: ['tabId'],
@@ -598,6 +629,9 @@ export function buildRequest(name, args, ctx) {
         params.set('includeScreenshot', 'true');
       }
       if (args.offset != null && args.offset !== '') params.set('offset', String(args.offset));
+      for (const name of ['mode', 'scopeRef', 'maxChars', 'snapshotId']) {
+        if (args[name] !== undefined) params.set(name, String(args[name]));
+      }
       if (args.annotateScreenshot === true || args.annotateScreenshot === 'true') params.set('annotateScreenshot', 'true');
       return {
         method: 'GET',

@@ -35,9 +35,9 @@ test('uses one ready-state check and one capture per eligible frame', async () =
   expect(frames[1].ariaSnapshot).not.toHaveBeenCalled();
   expect(snapshot).toBe('- link "Open" [e1]\n- iframe "pay":\n  - link "Open" [e2]\n  - link "Open" [e3]');
   expect([...refs.values()]).toEqual([
-    { role: 'link', name: 'Open', nth: 0 },
-    { role: 'link', name: 'Open', nth: 0, frameName: 'pay', frameUrl: 'https://example.test/pay' },
-    { role: 'link', name: 'Open', nth: 1, frameName: 'pay', frameUrl: 'https://example.test/pay' },
+    { role: 'link', name: 'Open', nth: 0, frameRevision: 0 },
+    { role: 'link', name: 'Open', nth: 0, frame: frames[0], frameUrl: 'https://example.test/pay', frameRevision: 0 },
+    { role: 'link', name: 'Open', nth: 1, frame: frames[0], frameUrl: 'https://example.test/pay', frameRevision: 0 },
   ]);
 });
 
@@ -65,11 +65,26 @@ test('fresh empty and failed captures have no refs after a successful call', asy
   expect((await captureAriaSnapshot(page, options)).refs.size).toBe(1);
 
   page.ariaSnapshot.mockResolvedValue('  ');
-  expect(await captureAriaSnapshot(page, options)).toEqual({ refs: new Map(), snapshot: null });
+  expect(await captureAriaSnapshot(page, options)).toEqual({ refs: new Map(), snapshot: '' });
 
   page.ariaSnapshot.mockRejectedValue(new Error('body unavailable'));
   expect(await captureAriaSnapshot(page, options)).toEqual({ refs: new Map(), snapshot: null });
   expect(page.ariaSnapshot).toHaveBeenCalledTimes(4);
+});
+
+test('a frame navigating to the same URL during capture supplies no stale refs', async () => {
+  const { page, frames } = mockPage('- button "Show"', [
+    ['', 'https://example.test/details', '- button "Choose"'],
+  ]);
+  const listeners = new Map();
+  page.on = (event, listener) => listeners.set(event, listener);
+  frames[0].ariaSnapshot.mockImplementation(async () => {
+    listeners.get('framenavigated')(frames[0]);
+    return '- button "Choose"';
+  });
+  const { refs, snapshot } = await captureAriaSnapshot(page, options);
+  expect(refs.size).toBe(1);
+  expect(snapshot).toBe('- button "Show" [e1]');
 });
 
 test('returns no partial refs when an iframe stalls past the deadline', async () => {

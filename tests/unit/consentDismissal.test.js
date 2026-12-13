@@ -1,42 +1,32 @@
-const { readFileSync } = process.getBuiltinModule('fs');
-const { join } = process.getBuiltinModule('path');
-
-const serverSource = readFileSync(join(process.cwd(), 'server.js'), 'utf-8');
-
-function sourceBetween(startMarker, endMarker) {
-  const start = serverSource.indexOf(startMarker);
-  const end = serverSource.indexOf(endMarker, start);
-  expect(start).toBeGreaterThanOrEqual(0);
-  expect(end).toBeGreaterThan(start);
-  return serverSource.slice(start, end);
-}
+import { jest } from '@jest/globals';
+import { waitForPageReady } from '../../lib/page-readiness.js';
 
 describe('consent dismissal safety contract', () => {
-  const waitForPageReady = sourceBetween(
-    'async function waitForPageReady',
-    'async function dismissConsentDialogs'
-  );
-  const dismissConsentDialogs = sourceBetween(
-    'async function dismissConsentDialogs',
-    '// --- Google SERP detection ---'
-  );
-
-  test('does not dismiss dialogs unless explicitly requested', () => {
-    expect(waitForPageReady).toContain('dismissConsent = false');
-    expect(waitForPageReady).toContain('if (dismissConsent) {');
+  test.each([undefined, false, 'false', true])('dismissConsent=%p requires explicit opt-in', async dismissConsent => {
+    const click = jest.fn().mockResolvedValue(undefined);
+    const page = {
+      locator: jest.fn(selector => selector === '#ready'
+        ? { first: () => ({ waitFor: async () => {} }) }
+        : { first: () => ({ isVisible: async () => true, click }) }),
+      waitForTimeout: async () => {},
+    };
+    const ready = await waitForPageReady(page, { selector: '#ready', dismissConsent, log: jest.fn() });
+    expect(ready).toBe(true);
+    expect(click).toHaveBeenCalledTimes(dismissConsent === true ? 1 : 0);
+    const selectors = page.locator.mock.calls.map(([selector]) => selector);
+    expect(selectors).toEqual(dismissConsent === true
+      ? ['#onetrust-banner-sdk #onetrust-accept-btn-handler', '#ready'] : ['#ready']);
   });
 
-  test('does not use generic dialog or modal selectors', () => {
-    expect(dismissConsentDialogs).not.toMatch(/dialog button|\[class\*="modal"\]|\[class\*="overlay"\]|aria-label="Close"/);
-    expect(dismissConsentDialogs).toContain('#onetrust-banner-sdk');
-  });
-
-  test('exposes consent dismissal as an opt-in wait request', () => {
-    const waitRoute = sourceBetween(
-      "app.post('/tabs/:tabId/wait'",
-      "app.post('/tabs/:tabId/click'"
-    );
-    expect(waitRoute).toContain('dismissConsent = false');
-    expect(waitRoute).toContain('waitForPageReady(tabState.page, { timeout, waitForNetwork, dismissConsent })');
+  test('does not probe generic dialogs or overlays', async () => {
+    const page = {
+      locator: jest.fn(selector => selector === '#ready'
+        ? { first: () => ({ waitFor: async () => {} }) }
+        : { first: () => ({ isVisible: async () => false }) }),
+    };
+    expect(await waitForPageReady(page, { selector: '#ready', dismissConsent: true, log: jest.fn() })).toBe(true);
+    for (const [selector] of page.locator.mock.calls) {
+      expect(selector).toMatch(/^#(ready$|onetrust-banner-sdk |CybotCookiebotDialog|qc-cmp2-ui )/);
+    }
   });
 });

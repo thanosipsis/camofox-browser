@@ -9,6 +9,7 @@ import {
   listUserTraces,
   statTrace,
   deleteTrace,
+  saveTrace,
   sweepOldTraces,
   makeTraceFilename,
 } from '../../lib/tracing.js';
@@ -124,5 +125,36 @@ describe('tracing', () => {
     const result = sweepOldTraces({ baseDir, ttlMs: 1, maxBytesPerFile: 10 });
     expect(result.scanned).toBe(1);
     expect(fs.existsSync(path.join(dir, 'note.txt'))).toBe(true);
+  });
+
+  test('an active archive is private, protected from sweeps, and published only when complete', async () => {
+    const dir = ensureTracesDir(baseDir, 'u');
+    const final = path.join(dir, makeTraceFilename());
+    const elapsedTime = Date.now() + 120_000;
+    await saveTrace(final, async temporary => {
+      fs.writeFileSync(temporary, 'trace');
+      fs.writeFileSync(path.join(dir, '.trace-abandoned.zip.partial'), 'incomplete');
+      expect(await listUserTraces(baseDir, 'u')).toEqual([]);
+      expect(resolveTracePath(baseDir, 'u', path.basename(temporary))).toBeNull();
+      expect(sweepOldTraces({ baseDir, ttlMs: 60_000, now: elapsedTime }).removedTtl).toBe(1);
+      expect(fs.existsSync(temporary)).toBe(true);
+    });
+
+    expect(fs.readFileSync(final, 'utf8')).toBe('trace');
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(final).mode & 0o777).toBe(0o600);
+    }
+    expect(sweepOldTraces({ baseDir, ttlMs: 60_000, now: elapsedTime }).removedTtl).toBe(1);
+  });
+
+  test('a failed trace write leaves no partial archive', async () => {
+    const dir = ensureTracesDir(baseDir, 'u');
+    const final = path.join(dir, makeTraceFilename());
+    await expect(saveTrace(final, async temporary => {
+      fs.writeFileSync(temporary, 'incomplete');
+      throw new Error('trace interrupted');
+    })).rejects.toThrow('trace interrupted');
+    expect(fs.readdirSync(dir)).toEqual([]);
   });
 });

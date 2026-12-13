@@ -71,6 +71,35 @@ afterAll(async () => {
   serverProcess = null;
 }, 30000);
 
+describe('POST /tabs/:tabId/wait', () => {
+  test.each([
+    [{ selector: '  ' }, /selector/i],
+    [{ state: 'visible' }, /state/i],
+    [{ selector: 'main', state: 'moving' }, /state/i],
+    [{ timeout: 0 }, /timeout/i],
+    [{ timeout: 60001 }, /timeout/i],
+  ])('rejects invalid wait options %p before looking up the tab', async (body, expected) => {
+    const { status, data } = await post(`/tabs/${TAB}/wait`, { userId: UNKNOWN_USER, ...body });
+    expect(status).toBe(400);
+    expect(data.error).toMatch(expected);
+  });
+
+  test('returns 404 for an unknown tab with valid options', async () => {
+    const { status } = await post(`/tabs/${TAB}/wait`, { userId: UNKNOWN_USER, selector: 'main', state: 'attached' });
+    expect(status).toBe(404);
+  });
+});
+
+describe('POST /tabs/:tabId/navigate', () => {
+  test('rejects a non-boolean deferRefs before looking up the tab', async () => {
+    const { status, data } = await post(`/tabs/${TAB}/navigate`, {
+      userId: UNKNOWN_USER, url: 'https://example.test/', deferRefs: 'true',
+    });
+    expect(status).toBe(400);
+    expect(data.error).toMatch(/deferRefs/i);
+  });
+});
+
 describe('POST /tabs/:tabId/mouse-wheel', () => {
   test('requires userId', async () => {
     const { status, data } = await post(`/tabs/${TAB}/mouse-wheel`, { deltaY: 500 });

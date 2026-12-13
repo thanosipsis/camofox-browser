@@ -96,6 +96,8 @@ describe('TOOL_DEFS', () => {
     const schema = TOOL_DEFS.find((t) => t.name === 'camofox_click').inputSchema;
     expect(schema.required).toEqual(['tabId']);
     expect(schema.properties.coordinates.required).toEqual(['x', 'y']);
+    expect(schema.properties.activation.enum).toEqual(['pointer', 'keyboard']);
+    expect(schema.properties.expectedVisible.type).toBe('string');
     expect(schema.properties.expected_role.type).toBe('string');
     expect(schema.properties.expected_accessible_name.type).toBe('string');
   });
@@ -139,6 +141,10 @@ describe('buildRequest', () => {
     ['camofox_actionables', { tabId: 't1', includeInputs: false }, { method: 'GET', path: '/tabs/t1/actionables?userId=u1&includeInputs=false', auth: 'accessKey', kind: 'json' }],
     ['camofox_snapshot', { tabId: 't1' }, { method: 'GET', path: '/tabs/t1/snapshot?userId=u1', auth: 'accessKey', kind: 'snapshot' }],
     ['camofox_snapshot', { tabId: 't1', offset: 40 }, { method: 'GET', path: '/tabs/t1/snapshot?userId=u1&offset=40', auth: 'accessKey', kind: 'snapshot' }],
+    ['camofox_snapshot', { tabId: 't1', mode: 'compact', scopeRef: 'e1', maxChars: 28000 },
+      { method: 'GET', path: '/tabs/t1/snapshot?userId=u1&mode=compact&scopeRef=e1&maxChars=28000', auth: 'accessKey', kind: 'snapshot' }],
+    ['camofox_snapshot', { tabId: 't1', mode: 'changed', snapshotId: '00000000-0000-4000-8000-000000000001' },
+      { method: 'GET', path: '/tabs/t1/snapshot?userId=u1&mode=changed&snapshotId=00000000-0000-4000-8000-000000000001', auth: 'accessKey', kind: 'snapshot' }],
     ['camofox_click', { tabId: 't1', ref: 'e1' }, { method: 'POST', path: '/tabs/t1/click', auth: 'accessKey', kind: 'json' }],
     ['camofox_type', { tabId: 't1', text: 'hi', pressEnter: true }, { method: 'POST', path: '/tabs/t1/type', auth: 'accessKey', kind: 'json' }],
     ['camofox_navigate', { tabId: 't1', url: 'https://y.com' }, { method: 'POST', path: '/tabs/t1/navigate', auth: 'accessKey', kind: 'json' }],
@@ -188,8 +194,8 @@ describe('buildRequest', () => {
   });
 
   test('click/type/navigate/scroll forward all non-routing args + userId in body', () => {
-    const spec = buildRequest('camofox_type', { tabId: 't1', ref: 'e2', text: 'hi', pressEnter: true }, CTX);
-    expect(spec.body).toEqual({ ref: 'e2', text: 'hi', pressEnter: true, userId: 'u1' });
+    const spec = buildRequest('camofox_type', { tabId: 't1', ref: 'e2', text: 'hi', pressEnter: true, mode: 'keyboard', delay: 40 }, CTX);
+    expect(spec.body).toEqual({ ref: 'e2', text: 'hi', pressEnter: true, mode: 'keyboard', delay: 40, userId: 'u1' });
     expect(spec.body.tabId).toBeUndefined();
   });
 
@@ -206,6 +212,24 @@ describe('buildRequest', () => {
       userId: 'u1',
     });
     expect(spec.body.tabId).toBeUndefined();
+  });
+
+  test('forwards optional navigation ref deferral', () => {
+    const args = { tabId: 't1', url: 'https://example.test/', deferRefs: true };
+    const schema = TOOL_DEFS.find(tool => tool.name === 'camofox_navigate').inputSchema;
+    expect(schema.properties.deferRefs.type).toBe('boolean');
+    expect(buildRequest('camofox_navigate', args, CTX).body).toEqual({
+      url: args.url, deferRefs: true, userId: 'u1',
+    });
+  });
+
+  test('forwards a targeted wait and advertises its supported states', () => {
+    const args = { tabId: 't1', selector: '#result', state: 'visible', timeout: 1500 };
+    const schema = TOOL_DEFS.find(tool => tool.name === 'camofox_wait').inputSchema;
+    expect(schema.properties.state.enum).toEqual(['attached', 'detached', 'visible', 'hidden']);
+    expect(buildRequest('camofox_wait', args, CTX).body).toEqual({
+      selector: '#result', state: 'visible', timeout: 1500, userId: 'u1',
+    });
   });
 
   test('upload body userId comes from the session context, not tool args', () => {

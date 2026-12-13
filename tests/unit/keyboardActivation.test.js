@@ -54,7 +54,7 @@ test('presses once and verifies a newly visible target', async () => {
 test('missing effect after dispatch never retries', async () => {
   const { run, button, expected } = fixture();
   expected.waitFor.mockRejectedValue(new Error('missing effect'));
-  await expect(run()).rejects.toThrow('missing effect');
+  await expect(run()).rejects.toThrow('Keyboard result could not be verified');
   expect(button.press).toHaveBeenCalledTimes(1);
   expect(button.dispose).toHaveBeenCalled();
 });
