@@ -1445,6 +1445,22 @@
                   "expected_accessible_name": {
                     "type": "string",
                     "description": "Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this accessible name. Returns semantic_target_mismatch with a fresh snapshot when the check fails."
+                  },
+                  "expected_form_method": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "get",
+                      "post",
+                      "dialog"
+                    ],
+                    "description": "Single pointer click by native button ref only. Check for no native submission (none) or this effective submit method before dispatch. Page handlers and later changes can still cause submission."
+                  },
+                  "expected_form_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "description": "With expected_form_method, also require this exact unique HTML form owner ID."
                   }
                 }
               }
