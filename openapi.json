@@ -255,7 +255,7 @@
           "Sessions"
         ],
         "summary": "Import localStorage into a session",
-        "description": "Seed per-origin localStorage for a session by visiting each declared origin and writing the entries. Origins must be unique HTTP/HTTPS origins without credentials (max 20); each origin may carry up to 500 entries.",
+        "description": "Seed localStorage using a temporary page for each origin. Provide up to 20 unique HTTP/HTTPS origins without credentials and up to 500 entries per origin.",
         "parameters": [
           {
             "name": "userId",
@@ -546,7 +546,7 @@
           "Tabs"
         ],
         "summary": "Create a new tab",
-        "description": "Creates a tab in the given session. Optionally navigates to an initial URL.",
+        "description": "Creates a tab in the given session. The optional initial URL is validated before recycling any idle tab.",
         "requestBody": {
           "required": true,
           "content": {
@@ -612,7 +612,7 @@
             }
           },
           "400": {
-            "description": "Missing required fields.",
+            "description": "Missing required fields or invalid initial URL.",
             "content": {
               "application/json": {
                 "schema": {
@@ -632,7 +632,7 @@
             }
           },
           "429": {
-            "description": "Tab capacity is occupied by active tabs or in-flight tab opens.",
+            "description": "No capacity for this open. At most one idle tab from the same group can be recycled. Close a tab or retry after active requests finish.",
             "content": {
               "application/json": {
                 "schema": {
@@ -725,7 +725,7 @@
           "Navigation"
         ],
         "summary": "Navigate a tab to a URL or macro",
-        "description": "Navigate to a URL or expand a search macro. Auto-creates tab if not found.",
+        "description": "Navigate an existing tab to a URL or expand a search macro. A queued navigation is discarded if the request ends or the tab is removed before dispatch.",
         "parameters": [
           {
             "name": "tabId",
@@ -823,6 +823,16 @@
           },
           "404": {
             "description": "Tab not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The tab was destroyed while the navigation was queued.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4025,7 +4035,7 @@
             }
           },
           "429": {
-            "description": "Tab capacity is occupied by active tabs or in-flight tab opens."
+            "description": "No capacity for this open. At most one idle tab from the same group can be recycled. Close a tab or retry after active requests finish."
           }
         }
       }

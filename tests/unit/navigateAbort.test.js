@@ -20,11 +20,8 @@ const serverSource = readFileSync(resolve(__dirname, '../../server.js'), 'utf8')
 
 describe('Navigate abort on tab deletion', () => {
   test('createTabState includes navigateAbort field', () => {
-    // The createTabState function should initialise navigateAbort: null
-    expect(serverSource).toContain('navigateAbort: null');
-    const fnMatch = serverSource.match(/function createTabState\(page\)\s*\{[^}]+\}/s);
-    expect(fnMatch).not.toBeNull();
-    expect(fnMatch[0]).toContain('navigateAbort');
+    const fnMatch = serverSource.match(/function createTabState\([^)]*\)\s*\{.*?\n\}/s);
+    expect(fnMatch?.[0]).toContain('navigateAbort: null');
   });
 
   test('navigateCurrentPage creates AbortController and races goto', () => {
