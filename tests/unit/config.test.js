@@ -197,6 +197,24 @@ describe('loadConfig', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  test.each([
+    [undefined, true],
+    ['', true],
+    ['invalid', true],
+    ['1', true],
+    ['true', true],
+    ['0', false],
+    ['false', false],
+  ])('sets and forwards pointer humanization for CAMOFOX_HUMANIZE=%p', (value, enabled) => {
+    if (value === undefined) delete process.env.CAMOFOX_HUMANIZE;
+    else process.env.CAMOFOX_HUMANIZE = value;
+
+    const config = loadConfig();
+
+    expect(config.humanize).toBe(enabled);
+    expect(config.serverEnv.CAMOFOX_HUMANIZE).toBe(value);
+  });
+
   test('disables default addons when CAMOFOX_DISABLE_DEFAULT_ADDONS is set', () => {
     delete process.env.CAMOFOX_DISABLE_DEFAULT_ADDONS;
     expect(loadConfig().disableDefaultAddons).toBe(false);

@@ -51,6 +51,12 @@ The form guard requires a unique, unchanged role and accessible name even when u
 
 Pointer clicks are the default. Operators can enable experimental keyboard activation for reversible controls by setting `CAMOFOX_KEYBOARD_ORIGINS` to comma-separated exact HTTP(S) origins, including non-default ports. Leave this unset for general browsing. The client must request `activation: "keyboard"`, supply both guards and a button ref, and specify a CSS selector in `expectedVisible` that becomes visible only on success. Only unique, visible native buttons of type button outside forms in the main document qualify. An ineligible control returns HTTP 422. A missing effect after Enter returns HTTP 409 with `click_outcome_unknown`. There is no automatic pointer fallback. Never enable this path for consequential actions.
 
+## Pointer timing
+
+Bundled Camoufox `152.0.4-beta.30` can add a noticeable delay to the first native click as the pointer travels to its target. To disable simulated pointer movement, set `CAMOFOX_HUMANIZE=0` or `CAMOFOX_HUMANIZE=false` in the server environment and restart the entire server process. The setting applies to every session. Requests cannot override it. Unset the variable and restart to restore the default. All other values keep simulation enabled.
+
+Clicks still use native pointer input and the same target checks. A more direct pointer path can skip intermediate hover events, changing which menus or tooltips appear. Check hover-dependent interactions before relying on the faster setting.
+
 ## Resource and privacy limits
 
 Snapshot, actionable control and table row reads share the per-user limit. When several reads are waiting on the same tab lock, a new read on an idle tab can use available capacity. This optimization is disabled when the proxy can rotate sessions. The total request bound and queue deadlines stay the same. Wait for each action to finish before sending a dependent action.

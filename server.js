@@ -1247,7 +1247,7 @@ async function launchBrowserInstance(signal) {
         executable_path: externalCamoufox?.executablePath,
         headless: useVirtualDisplay ? false : !useDesktopWindow,
         os: hostOS,
-        humanize: true,
+        humanize: CONFIG.humanize,
         enable_cache: true,
         proxy: launchProxy,
         geoip: !!launchProxy,
