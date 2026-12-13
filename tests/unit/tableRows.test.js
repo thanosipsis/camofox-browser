@@ -139,3 +139,20 @@ test('explicit and generated IDs cannot shadow other tables or exceed the advert
     expect((await extractTableRows(page, table.tableId)).rows).toEqual(table.rows);
   }
 });
+
+test('table labels cannot import text from controls or other tables', async () => {
+  const page = fixture(`
+    <select name="secret"><option id="choice">OPTION-MARKER</option></select>
+    <table><tbody><tr><td id="blocked">BLOCKED-MARKER</td><td><input type="password"></td></tr></tbody></table>
+    <p id="plain">Approved</p>
+    <table id="public" aria-labelledby="blocked plain choice caption nested">
+      <caption id="caption">Overview</caption>
+      <tbody><tr><td>Data<table><tbody><tr><td id="nested">Nested content</td></tr></tbody></table></td></tr></tbody>
+    </table>`);
+  const preview = await extractPageStructure(page);
+  const live = await extractTableRows(page, 'public');
+  expect(live.label).toBe('Approved Overview');
+  expect(preview.tables[0].label).toBe(live.label);
+  expect(preview.evidenceLimits[0].tableLabel).toBe(live.label);
+  expect(JSON.stringify([preview, live])).not.toContain('MARKER');
+});
