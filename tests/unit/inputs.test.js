@@ -1,0 +1,132 @@
+import { jest } from '@jest/globals';
+import { webcrypto } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { createContext, runInContext } from 'node:vm';
+import { parseHTML } from 'linkedom';
+import { inputsForRefs } from '../../lib/inputs.js';
+
+const field = (name, nth = 0, extra = {}) => ({ role: 'textbox', name, nth, frameRevision: 0, ...extra });
+
+function inputPage(html, matches) {
+  const { document, HTMLInputElement, HTMLTextAreaElement } = parseHTML(`<html><body>${html}</body></html>`);
+  for (const element of document.querySelectorAll('input,textarea')) {
+    if (element.localName === 'input' && !element.type) element.type = 'text';
+    element.getBoundingClientRect = () => ({
+      width: 20, height: 10, top: element.hidden ? 900 : 10, bottom: 20, left: 10, right: 30,
+    });
+  }
+  const context = createContext({
+    crypto: webcrypto, document, HTMLInputElement, HTMLTextAreaElement,
+    window: { innerWidth: 800, innerHeight: 600, getComputedStyle: () => ({}) },
+  });
+  const frame = {};
+  const page = new EventEmitter();
+  page.mainFrame = () => frame;
+  page.getByRole = jest.fn((role, { name }) => ({
+    evaluateAll: async (fn, ordinals) => {
+      const ids = matches[`${role}:${name}`] ?? [];
+      if (ids instanceof Error) throw ids;
+      context.elements = ids.map((id) => document.getElementById(id));
+      context.ordinals = ordinals;
+      return runInContext(`(${fn})(elements, ordinals)`, context);
+    },
+  }));
+  return { page, document };
+}
+
+test('groups exact duplicates while retaining hidden and missing ordinals, frame scope and ref order', async () => {
+  const { page } = inputPage(`
+    <input id="first" aria-label="City" hidden>
+    <label for="other">Notes</label><textarea id="other">private notes</textarea>
+    <input id="second" aria-label="City" value="private city" readonly>
+    <input id="ignored" aria-label="City" value="not in snapshot">
+    <input id="search" type="search" aria-label="City">`, {
+    'textbox:City': ['first', 'second', 'ignored'],
+    'textbox:Notes': ['other'],
+    'textbox:Lost': new Error('detached'),
+    'searchbox:City': ['search'],
+  });
+  const refs = new Map([
+    ['e1', field('City')], ['e2', field('Notes')], ['e3', field('City', 1)], ['e4', field('Lost')],
+    ['e5', field('Gone')], ['e6', field('City', 0, { role: 'searchbox' })],
+    ['e7', field('Frame', 0, { frame: {} })], ['e8', field('Old', 0, { frameRevision: 1 })],
+    ['e9', field('Button', 0, { role: 'button' })],
+  ]);
+
+  const inputs = await inputsForRefs(page, refs, Infinity);
+  expect(inputs).toMatchObject([
+    { ref: 'e2', inputType: 'textarea', label: 'Notes' },
+    { ref: 'e3', inputType: 'text', label: 'City' },
+    { ref: 'e6', inputType: 'search', label: 'City' },
+  ]);
+  expect(JSON.stringify(inputs)).not.toMatch(/private|identityToken|not in snapshot/);
+  expect(page.getByRole.mock.calls).toEqual([
+    ['textbox', { name: 'City', exact: true }],
+    ['textbox', { name: 'Notes', exact: true }],
+    ['textbox', { name: 'Lost', exact: true }],
+    ['textbox', { name: 'Gone', exact: true }],
+    ['searchbox', { name: 'City', exact: true }],
+  ]);
+});
+
+test('keeps opaque identities across renames and input-driven focused replacements', async () => {
+  const matches = { 'textbox:City': ['old'], 'textbox:Town': ['old'] };
+  const { page, document } = inputPage('<input id="old"><input id="new"><input id="unrelated">', matches);
+  const id = async (name) => (await inputsForRefs(page, new Map([['e1', field(name)]]), Infinity))[0].targetId;
+  const first = await id('City');
+  expect(first).toMatch(/^[\w-]{43}$/);
+  expect(await id('Town')).toBe(first);
+  document.getElementById('old').dispatchEvent(new document.defaultView.Event('input'));
+  document.activeElement = document.getElementById('new');
+  matches['textbox:Town'] = ['new'];
+  expect(await id('Town')).toBe(first);
+  matches['textbox:Town'] = ['unrelated'];
+  expect(await id('Town')).not.toBe(first);
+});
+
+test('bounds simultaneous lookups and starts no further batch once the shared budget expires', async () => {
+  const { page } = inputPage('', {});
+  const reads = [];
+  page.getByRole.mockImplementation(() => ({
+    evaluateAll: () => {
+      const read = Promise.withResolvers();
+      reads.push(read);
+      return read.promise;
+    },
+  }));
+  const refs = new Map(Array.from({ length: 10 }, (_, i) => [`e${i}`, field(`Field ${i}`)]));
+  const clock = jest.spyOn(performance, 'now').mockReturnValue(10);
+  try {
+    expect(await inputsForRefs(page, refs, 10)).toEqual([]);
+    expect(reads).toHaveLength(0);
+    const pending = inputsForRefs(page, refs, 20);
+    expect(reads).toHaveLength(4);
+    clock.mockReturnValue(20);
+    for (const [index, read] of [...reads.entries()].reverse()) {
+      read.resolve([{ state: { visible: true }, identityToken: String(index) }]);
+    }
+    expect((await pending).map(({ ref }) => ref)).toEqual(['e0', 'e1', 'e2', 'e3']);
+    expect(reads).toHaveLength(4);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('discards results if the main document changes during discovery', async () => {
+  const { page } = inputPage('<input id="city">', { 'textbox:City': ['city'] });
+  const pending = inputsForRefs(page, new Map([['e1', field('City')]]), Infinity);
+  page.emit('framenavigated', page.mainFrame());
+  expect(await pending).toEqual([]);
+});
+
+test('the final batch inspects only enough controls to reach the 100 visible input cap', async () => {
+  const { page } = inputPage('', {});
+  page.getByRole.mockImplementation((role, { name }) => ({
+    evaluateAll: async () => [{ state: { visible: name !== 'Field 0' }, identityToken: name }],
+  }));
+  const refs = new Map(Array.from({ length: 110 }, (_, i) => [`e${i}`, field(`Field ${i}`)]));
+  const inputs = await inputsForRefs(page, refs, Infinity);
+  expect(inputs).toHaveLength(100);
+  expect(inputs.at(-1).ref).toBe('e100');
+  expect(page.getByRole).toHaveBeenCalledTimes(101);
+});
