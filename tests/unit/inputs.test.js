@@ -9,7 +9,17 @@ const field = (name, nth = 0, extra = {}) => ({ role: 'textbox', name, nth, fram
 
 function inputPage(html, matches) {
   const { document, HTMLInputElement, HTMLTextAreaElement } = parseHTML(`<html><body>${html}</body></html>`);
+  // Linkedom does not implement form ownership or layout.
+  for (const form of document.querySelectorAll('form')) {
+    form.method = form.getAttribute('method') || 'get';
+    form.target = form.getAttribute('target') || '';
+    form.elements = [];
+  }
   for (const element of document.querySelectorAll('input,textarea')) {
+    const owner = element.getAttribute('form');
+    element.form = owner === null ? element.closest('form') : document.getElementById(owner);
+    element.form?.elements.push(element);
+    element.autocomplete = element.getAttribute('autocomplete') || '';
     if (element.localName === 'input' && !element.type) element.type = 'text';
     element.getBoundingClientRect = () => ({
       width: 20, height: 10, top: element.hidden ? 900 : 10, bottom: 20, left: 10, right: 30,
@@ -129,4 +139,27 @@ test('the final batch inspects only enough controls to reach the 100 visible inp
   expect(inputs).toHaveLength(100);
   expect(inputs.at(-1).ref).toBe('e100');
   expect(page.getByRole).toHaveBeenCalledTimes(101);
+});
+
+test('checks the native form owner for external and reassigned controls without reading their values', async () => {
+  const { page } = inputPage(`
+    <form id="account" method="post" target="_blank">
+      <input type="password" value="do not relay">
+    </form>
+    <form id="other">
+      <textarea id="memo" form="account">private memo</textarea>
+      <input id="unowned" form="missing">
+    </form>
+    <input id="query" form="account">
+    <input id="aux" form="account" autocomplete="one-time-code" value="123456">`, {
+    'textbox:Query': ['query'], 'textbox:Memo': ['memo'], 'textbox:Unowned': ['unowned'],
+  });
+  const refs = new Map([['e1', field('Query')], ['e2', field('Memo')], ['e3', field('Unowned')]]);
+  const inputs = await inputsForRefs(page, refs, Infinity);
+  const account = {
+    present: true, method: 'post', target: 'other',
+    sensitiveSignals: { credentials: true, payment: false, oneTimeCode: true },
+  };
+  expect(inputs.map(({ form }) => form)).toMatchObject([account, account, { present: false }]);
+  expect(JSON.stringify(inputs)).not.toMatch(/do not relay|private memo|123456/);
 });
