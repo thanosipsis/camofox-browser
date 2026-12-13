@@ -46,7 +46,7 @@ describe('launch compatibility source contract', () => {
 
   test('does not gate browser launch on a Google probe', () => {
     const launchBrowser = sourceBetween(
-      'async function launchBrowserInstance()',
+      'async function launchBrowserInstance(',
       'async function ensureBrowser()'
     );
 
@@ -61,7 +61,7 @@ describe('launch compatibility source contract', () => {
       'let sessionProxy = null;'
     );
     const launchBrowser = sourceBetween(
-      'async function launchBrowserInstance()',
+      'async function launchBrowserInstance(',
       'async function ensureBrowser()'
     );
 
@@ -73,7 +73,7 @@ describe('launch compatibility source contract', () => {
 
   test('uses a real desktop window only when interactive desktop mode is explicit', () => {
     const launch = sourceBetween(
-      'async function launchBrowserInstance()',
+      'async function launchBrowserInstance(',
       'async function ensureBrowser()'
     );
 
@@ -85,10 +85,10 @@ describe('launch compatibility source contract', () => {
   test('falls back when optional GeoIP setup is unavailable', () => {
     const geoipFallback = sourceBetween(
       'function isCamoufoxGeoipError',
-      'async function launchBrowserInstance()'
+      'async function launchBrowserInstance('
     );
     const launchBrowser = sourceBetween(
-      'async function launchBrowserInstance()',
+      'async function launchBrowserInstance(',
       'async function ensureBrowser()'
     );
 
