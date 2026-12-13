@@ -14,7 +14,11 @@ A default snapshot still returns the accessibility tree. MCP now requests text b
 | `offset=4000&snapshotId=…` | Use the prior response's nextOffset and snapshotId together to continue the frozen text. |
 | `mode=changed&snapshotId=…` | Compare with the last capture. Check snapshotKind for full, delta or unchanged. |
 
-Only the latest view is retained per tab. A stale cursor returns HTTP 409. Start a fresh snapshot and discard the previous cursor and refs. Older offset-only clients retain default full pagination. A new screenshot shows the live page even on a text continuation. Check `captureStatus` to distinguish unavailable data from an empty page. A projection retains the full interaction ref table. Compact, scoped and change views omit structure. On actionables, set `includeInputs=false` if only controls are needed. The [read-only target plan](../examples/read-only-target-plan.md) resolves several exact targets in one observation.
+Repeated buttons and links can be hard to tell apart. In compact mode, the server keeps short, differing text immediately before repeated controls in the same collection. Nearby text is a clue only. A guarded click still refuses ambiguous targets. Use a full snapshot when a description is long or separated from the control.
+
+Offsets and totalChars count UTF-16 code units. Use the exact nextOffset returned by the server. A page can end one unit early to avoid splitting a character. A one-unit cap returns a whole two-unit character when needed. When scoping to a repeated label, a change to the referenced subtree can invalidate the scope.
+
+Only the latest view is retained per tab. A stale cursor returns HTTP 409. Start a fresh snapshot and discard the previous cursor and refs. Older offset-only clients retain default full pagination. A new screenshot shows the live page even on a text continuation. Check `captureStatus` to distinguish unavailable data from an empty page. A projection retains the full interaction ref table. Compact, scoped and change views omit structure. On actionables, set `includeInputs=false` if only controls are needed. If you request input details, the browser inspects small groups of exact matches. Sensitivity hints follow the native form owner, including controls outside the form. Absence of a hint does not establish that a field is safe to fill. The [read-only target plan](../examples/read-only-target-plan.md) resolves several exact targets in one observation.
 
 ## Dispatch once and verify
 
