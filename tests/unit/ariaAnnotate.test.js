@@ -42,3 +42,17 @@ describe('addSnapshotRefs', () => {
       .toBe('- link [e1] "Open"');
   });
 });
+
+test('quoted and escaped names keep the ref outside the label and decode for exact lookup', () => {
+  const name = 'Read "A" [e10] \\ Notes';
+  const label = JSON.stringify(name);
+  const yaml = '- link ' + label + ':\n- link ' + label + ' [disabled]';
+  for (const legacy of [false, true]) {
+    const refs = new Map();
+    const annotated = addSnapshotRefs(yaml, refs, 500, { annotate: true, legacy });
+    expect(annotated).toBe(legacy
+      ? '- link [e1] ' + label + ':\n- link [e2] ' + label + ' [disabled]'
+      : '- link ' + label + ' [e1]:\n- link ' + label + ' [e2] [disabled]');
+    expect([...refs.values()]).toEqual([{ role: 'link', name, nth: 0 }, { role: 'link', name, nth: 1 }]);
+  }
+});

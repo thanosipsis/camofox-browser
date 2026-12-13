@@ -2503,19 +2503,27 @@ async function extractGoogleSerp(page) {
     const elements = [];
     let refCounter = 1;
     
+    // Page text occupies one row. Escape quoted labels only when rendering,
+    // so exact locators keep the accessible name instead of its serialization.
+    function singleLine(value, limit) {
+      const text = value.replace(/[\r\n\u0085\u2028\u2029]+/g, ' ');
+      if (!limit || text.length <= limit) return text;
+      return text.slice(0, text.codePointAt(limit - 1) > 0xffff ? limit - 1 : limit);
+    }
+
     function addRef(role, name) {
       const id = 'e' + refCounter++;
       elements.push({ id, role, name });
       return id;
     }
     
-    snapshot.push('- heading "' + document.title.replace(/"/g, '\\"') + '"');
+    snapshot.push('- heading ' + JSON.stringify(singleLine(document.title)));
     
     const searchInput = document.querySelector('input[name="q"], textarea[name="q"]');
     if (searchInput) {
       const name = 'Search';
       const refId = addRef('searchbox', name);
-      snapshot.push('- searchbox "' + name + '" [' + refId + ']: ' + (searchInput.value || ''));
+      snapshot.push('- searchbox "' + name + '" [' + refId + ']: ' + singleLine(searchInput.value || ''));
     }
     
     const navContainer = document.querySelector('div[role="navigation"], div[role="list"]');
@@ -2524,11 +2532,11 @@ async function extractGoogleSerp(page) {
       if (navLinks.length > 0) {
         snapshot.push('- navigation:');
         navLinks.forEach(a => {
-          const text = (a.textContent || '').trim();
+          const text = singleLine((a.textContent || '').trim());
           if (!text || text.length < 1) return;
           if (/^\d+$/.test(text) && parseInt(text) < 50) return;
           const refId = addRef('link', text);
-          snapshot.push('  - link "' + text + '" [' + refId + ']');
+          snapshot.push('  - link ' + JSON.stringify(text) + ' [' + refId + ']');
         });
       }
     }
@@ -2549,27 +2557,27 @@ async function extractGoogleSerp(page) {
           || mainLink.parentElement?.parentElement
           || mainLink.parentElement
           || resultContainer;
-        const title = h3.textContent.trim().replace(/"/g, '\\"');
+        const title = singleLine(h3.textContent.trim());
         if (!title) continue;
         const href = mainLink.href;
         const cite = block.querySelector('cite');
-        const displayUrl = cite ? cite.textContent.trim() : '';
+        const displayUrl = cite ? singleLine(cite.textContent.trim()) : '';
 
         let snippet = '';
         for (const sel of ['[data-sncf]', '[data-content-feature="1"]', '.VwiC3b', 'div[style*="-webkit-line-clamp"]', 'span.aCOpRe']) {
           const el = block.querySelector(sel);
-          if (el && !h3.contains(el)) { snippet = el.textContent.trim().slice(0, 300); break; }
+          if (el && !h3.contains(el)) { snippet = singleLine(el.textContent.trim(), 300); break; }
         }
         if (!snippet) {
           const allText = block.textContent.trim().replace(/\s+/g, ' ');
           const titleOffset = allText.indexOf(h3.textContent.trim());
           const afterTitle = titleOffset >= 0 ? allText.slice(titleOffset + h3.textContent.trim().length) : allText;
-          if (afterTitle.length > 20) snippet = afterTitle.trim().slice(0, 300);
+          if (afterTitle.length > 20) snippet = singleLine(afterTitle.trim(), 300);
         }
 
         const refId = addRef('link', title);
-        snapshot.push('- link "' + title + '" [' + refId + ']:');
-        snapshot.push('  - /url: ' + href);
+        snapshot.push('- link ' + JSON.stringify(title) + ' [' + refId + ']:');
+        snapshot.push('  - /url: ' + singleLine(href));
         if (displayUrl) snapshot.push('  - cite: ' + displayUrl);
         if (snippet) snapshot.push('  - text: ' + snippet);
       }
@@ -2579,10 +2587,10 @@ async function extractGoogleSerp(page) {
     if (paaItems.length > 0) {
       snapshot.push('- heading "People also ask"');
       paaItems.forEach(q => {
-        const text = (q.textContent || '').trim().replace(/"/g, '\\"').slice(0, 150);
+        const text = singleLine((q.textContent || '').trim(), 150);
         if (text) {
           const refId = addRef('button', text);
-          snapshot.push('  - button "' + text + '" [' + refId + ']');
+          snapshot.push('  - button ' + JSON.stringify(text) + ' [' + refId + ']');
         }
       });
     }
