@@ -1924,14 +1924,14 @@ async function recycleOldestTab(session, reqId, userId, sessionKey) {
   return { recycledTabId: tabId, recycledFromGroup: sessionKey };
 }
 
-function tabPageReservation(reqId, userId, sessionKey) {
+function tabPageReservation(reqId, userId, sessionKey, isAbandoned) {
   return (session) => reservePageSlot(session, {
     sessions: () => new Set([...sessions.values(), ...Array.from(sessionTeardowns.values(), ({ session }) => session)]),
     perSessionLimit: MAX_TABS_PER_SESSION,
     globalLimit: MAX_TABS_GLOBAL,
     recycle: () => recycleOldestTab(session, reqId, userId, sessionKey),
     assertOpen: () => {
-      if (session._closing) throw sessionCreationCancelled();
+      if (session._closing || isAbandoned?.()) throw sessionCreationCancelled();
     },
   });
 }
@@ -2917,7 +2917,7 @@ app.post('/pressure/cleanup', async (req, res) => {
  *   post:
  *     tags: [Tabs]
  *     summary: Create a new tab
- *     description: Creates a tab in the given session. Optionally navigates to an initial URL.
+ *     description: Creates a tab in the given session. The optional initial URL is validated before recycling any idle tab.
  *     requestBody:
  *       required: true
  *       content:
@@ -2961,7 +2961,7 @@ app.post('/pressure/cleanup', async (req, res) => {
  *                   type: boolean
  *                   description: False when the optional initial document navigation returned HTTP 400 or higher.
  *       400:
- *         description: Missing required fields.
+ *         description: Missing required fields or invalid initial URL.
  *         content:
  *           application/json:
  *             schema:
@@ -3045,8 +3045,12 @@ app.post('/tabs', async (req, res) => {
           { statusCode: 409 },
         );
       }
+      // Reserving a slot can close an idle tab. Validate before admission,
+      // and check abandonment again on every attempt after a slow build.
+      const urlErr = url && validateUrl(url);
+      if (urlErr) throw Object.assign(new Error(urlErr), { statusCode: 400 });
       let session = await getSession(userId, { trace: !!trace });
-      const reservePage = tabPageReservation(req.reqId, userId, resolvedSessionKey);
+      const reservePage = tabPageReservation(req.reqId, userId, resolvedSessionKey, () => abandoned);
       const createdPage = await createPageWithRecoveryForUser(userId, session, { trace: !!trace, reservePage });
       session = createdPage.session;
       let page = createdPage.page;
@@ -3068,8 +3072,6 @@ app.post('/tabs', async (req, res) => {
       }
 
       if (url) {
-        const urlErr = validateUrl(url);
-        if (urlErr) throw Object.assign(new Error(urlErr), { statusCode: 400 });
         tabState.lastRequestedUrl = url;
         try {
           const navigationResponse = await withPageLoadDuration('open_url', () => navigatePage(page, url));
