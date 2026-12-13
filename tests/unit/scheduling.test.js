@@ -29,6 +29,22 @@ describe('operation scheduling', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  test('handoff at the queue deadline skips expired work and serves the next live waiter', async () => {
+    jest.useFakeTimers();
+    const schedule = createUserConcurrency({ limit: 1, timeoutMs: 100 });
+    const active = schedule('user', () => new Promise(resolve => setTimeout(resolve, 100)));
+    const click = jest.fn();
+    const expired = schedule('user', click).catch(err => err.message);
+    await jest.advanceTimersByTimeAsync(50);
+    const next = schedule('user', () => 'admitted');
+    await jest.advanceTimersByTimeAsync(50);
+    await active;
+    expect(click).not.toHaveBeenCalled();
+    await expect(expired).resolves.toContain('User concurrency limit reached');
+    await expect(next).resolves.toBe('admitted');
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   test('settled work clears its deadline and timeout still reports the operation label', async () => {
     jest.useFakeTimers();
     await expect(withTimeout(Promise.resolve('done'), 100, 'action')).resolves.toBe('done');

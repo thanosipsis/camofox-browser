@@ -39,6 +39,23 @@ describe('tab operation admission', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  test('a busy event loop cannot admit an expired waiter before its timer runs', async () => {
+    const onQueueTimeout = jest.fn();
+    const lock = new TabLock({ queueTimeoutMs: 100, onQueueTimeout });
+    // A timer registered first can release the slot in a microtask before the
+    // queued waiter's equally due timer runs.
+    const busy = new Promise(resolve => setTimeout(resolve, 100));
+    const first = lock.run(() => busy, 200);
+    const click = jest.fn();
+    const expired = lock.run(click, 200).catch(err => err.message);
+    await jest.advanceTimersByTimeAsync(100);
+    await first;
+    expect(click).not.toHaveBeenCalled();
+    await expect(expired).resolves.toBe('Tab lock queue timeout');
+    expect(onQueueTimeout).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   test('a timeout that keeps the tab still holds the lock until the operation ends', async () => {
     const lock = new TabLock({ queueTimeoutMs: 500 });
     const operation = Promise.withResolvers();
