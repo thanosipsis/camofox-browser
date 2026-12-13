@@ -1199,7 +1199,7 @@
           "Content"
         ],
         "summary": "Read paginated rows of an advertised table",
-        "description": "Returns a row-paginated, read-only view of a single table. tableId must be one advertised by the current snapshot's structure (table.id or the positional table-N fallback). Rowspan/colspan are expanded so each row aligns with the header fields. Tables containing credential/secret/token/api-key inputs are not returned.",
+        "description": "Reads a live table using structure.tables[].tableId from a full snapshot (for example table-1). Rowspan and colspan are expanded. Use pagination.nextOffset for the next page. Tables with sensitive controls or ambiguous IDs are unavailable.",
         "parameters": [
           {
             "name": "tabId",
@@ -1231,9 +1231,23 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "default": 0
             },
-            "description": "Row offset to start from (default 0)."
+            "description": "Zero-based row offset in decimal digits."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "default": 200
+            },
+            "description": "Positive decimal row count. Values above 200 are capped at 200."
           }
         ],
         "responses": {
@@ -1248,7 +1262,7 @@
             }
           },
           "400": {
-            "description": "Missing userId or invalid offset.",
+            "description": "Missing userId or invalid offset or limit.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1258,7 +1272,7 @@
             }
           },
           "404": {
-            "description": "Tab or advertised table not found.",
+            "description": "Tab not found or table unavailable.",
             "content": {
               "application/json": {
                 "schema": {
