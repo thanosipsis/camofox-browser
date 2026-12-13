@@ -34,6 +34,28 @@ describe('Downloads and Images', () => {
     }
   });
 
+  test('network images at the cap stay intact and oversized reads omit unknown sizes', async () => {
+    const client = createClient(serverUrl);
+    try {
+      const { tabId } = await client.createTab(`${testSiteUrl}/images-page`);
+      const metadata = await client.getImages(tabId);
+      const src = metadata.images.find(image => image.alt === 'Sample').src;
+      const bytes = Buffer.from(src.split(',')[1], 'base64').length;
+      const read = async maxBytes => {
+        const { images } = await client.getImages(tabId, { includeData: true, maxBytes });
+        return images.find(image => image.alt === 'Fetched');
+      };
+
+      const skipped = await read(bytes - 1);
+      expect(skipped).toMatchObject({ dataSkipped: 'max_bytes_exceeded', mimeType: 'image/png' });
+      expect(skipped).not.toHaveProperty('bytes');
+      expect(skipped).not.toHaveProperty('dataUrl');
+      expect(await read(bytes)).toMatchObject({ dataUrl: src, bytes, mimeType: 'image/png' });
+    } finally {
+      await client.cleanup();
+    }
+  });
+
   test('GET /tabs/:tabId/downloads captures browser downloads', async () => {
     const client = createClient(serverUrl);
 

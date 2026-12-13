@@ -348,6 +348,7 @@ function createTestApp() {
       <body>
         <h1>Images</h1>
         <img alt="Sample" src="data:image/png;base64,${samplePngBase64}" />
+        <img alt="Fetched" src="/bare-image" />
       </body></html>
     `);
   });
