@@ -1,7 +1,7 @@
 import { describe, expect, test } from '@jest/globals';
 import { EventEmitter } from 'node:events';
 import { getPageRevision } from '../../lib/ref-locator.js';
-import { cachedSnapshotView, createSnapshotView, snapshotOptions, snapshotViewResponse } from '../../lib/snapshot-view.js';
+import { cachedSnapshotView, createSnapshotView, snapshotOptions, snapshotViewResponse, trackSnapshotNavigation } from '../../lib/snapshot-view.js';
 
 const snapshot = [
   '- main:',
@@ -147,6 +147,27 @@ describe('snapshot views', () => {
 });
 
 describe('snapshot identity across views', () => {
+  test.each(['framenavigated', 'frameattached', 'framedetached'])('%s releases obsolete evidence without remapping action refs', (event) => {
+    const capture = makeCapture({ snapshot: 'X'.repeat(85000) });
+    const view = createSnapshotView(capture, {});
+    const tab = {
+      page: capture.page, refs: capture.refs, lastSnapshotView: view,
+      lastSnapshot: capture.snapshot, lastStructure: capture.structure,
+    };
+    trackSnapshotNavigation(tab);
+    const { nextOffset: offset, snapshotId } = snapshotViewResponse(view, 0);
+    const frame = {};
+    capture.page.emit(event, frame);
+    expect(tab).toMatchObject({ lastSnapshotView: null, lastSnapshot: null, lastStructure: null });
+    expect(tab.refs).toBe(capture.refs);
+    // The original URL can return on a later history traversal.
+    capture.page.emit('framenavigated', frame);
+    const now = { ...current(capture), revision: getPageRevision(tab.page), hasCurrentSnapshot: false };
+    expect(cachedSnapshotView(tab.lastSnapshotView, { offset }, now)).toBeNull();
+    expect(() => cachedSnapshotView(tab.lastSnapshotView, { offset, snapshotId }, now))
+      .toThrow(expect.objectContaining({ statusCode: 409, code: 'stale_snapshot' }));
+  });
+
   test.each(['full', 'compact'])('duplicate scopes in %s retain their original subtree or expire', (mode) => {
     const link = { role: 'link', name: 'Open', nth: 0 };
     const capture = makeCapture({

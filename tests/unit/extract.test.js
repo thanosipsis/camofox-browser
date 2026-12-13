@@ -1,4 +1,6 @@
-import { validateSchema, extractDeterministic } from '../../lib/extract.js';
+import { EventEmitter } from 'node:events';
+import { validateSchema, extractDeterministic, extractionEvidence } from '../../lib/extract.js';
+import { getFrameRevision } from '../../lib/ref-locator.js';
 
 function makeRefs(entries) {
   return new Map(entries);
@@ -39,23 +41,24 @@ function simulateExtractHandler({ tabId, body, sessions }) {
   tabState.toolCalls++;
   tabState.consecutiveTimeouts = 0;
 
-  if (!tabState.refs || tabState.refs.size === 0) {
+  const { refs, snapshot } = extractionEvidence(tabState);
+  if (refs.size === 0) {
     return {
       status: 409,
       body: {
         error: 'no refs available -- call GET /tabs/:tabId/snapshot first to build the ref table',
-        snapshot: tabState.lastSnapshot || null,
+        snapshot,
       },
     };
   }
 
   try {
-    const data = extractDeterministic({ schema, refs: tabState.refs });
+    const data = extractDeterministic({ schema, refs });
     return { status: 200, body: { ok: true, data } };
   } catch (extractErr) {
     return {
       status: 422,
-      body: { ok: false, error: extractErr.message, snapshot: tabState.lastSnapshot || null },
+      body: { ok: false, error: extractErr.message, snapshot },
     };
   }
 }
@@ -75,6 +78,32 @@ function buildSessions({ userId = 'u1', tabId = 't1', refs = null, lastSnapshot 
   };
   return { sessions: new Map([[userId, session]]), tabState };
 }
+
+test('page-initiated navigation and detached frames cannot supply old names to extraction', () => {
+  const main = {};
+  const page = Object.assign(new EventEmitter(), { mainFrame: () => main });
+  let detached = false;
+  const child = { isDetached: () => detached, page: () => page, url: () => 'https://example.test/child' };
+  const refs = makeRefs([
+    ['e1', { name: 'Main', frameRevision: getFrameRevision(page, main) }],
+    ['e2', { name: 'Child', frame: child, frameUrl: child.url(), frameRevision: getFrameRevision(page, child) }],
+  ]);
+  const { sessions, tabState } = buildSessions({ refs, lastSnapshot: 'Old text' });
+  tabState.page = page;
+  const extract = ref => simulateExtractHandler({
+    sessions, tabId: 't1', body: { userId: 'u1', schema: {
+      type: 'object', required: ['name'], properties: { name: { 'x-ref': ref } },
+    } },
+  });
+  expect(extract('e2').body.data.name).toBe('Child');
+  detached = true;
+  page.emit('framedetached', child);
+  expect(extract('e2')).toMatchObject({ status: 422, body: { snapshot: null } });
+  expect(extract('e1').body.data.name).toBe('Main');
+  page.emit('framenavigated', main);
+  expect(extract('e1')).toMatchObject({ status: 409, body: { snapshot: null } });
+  expect(tabState.refs.size).toBe(2);
+});
 
 describe('validateSchema', () => {
   test('rejects missing schema', () => {

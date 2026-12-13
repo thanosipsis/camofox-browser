@@ -529,7 +529,7 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_extract',
     description:
-      'Extract structured data from a Camoufox page using a JSON Schema describing the fields to pull out. Returns data matching the schema.',
+      'Extract fields using JSON Schema properties with x-ref hints. Take a fresh snapshot after navigation. Refs from navigated or detached frames are excluded.',
     inputSchema: {
       type: 'object',
       properties: {

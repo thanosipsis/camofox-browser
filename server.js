@@ -18,7 +18,7 @@ import { createPluginEvents, loadPlugins, typeEventPayload } from './lib/plugins
 import { requireAuth, accessKeyMiddleware, timingSafeCompare as _timingSafeCompare, isLoopbackAddress as _isLoopbackAddress } from './lib/auth.js';
 import { createStorageStateExportHandler } from './lib/storage-state.js';
 import { MIN_USABLE_POPUP, POPUP_RESIZE_TARGET, shouldResizePopup } from './lib/popup-sizing.js';
-import { cachedSnapshotView, createSnapshotView, snapshotOptions, snapshotViewResponse, staleSnapshot } from './lib/snapshot-view.js';
+import { cachedSnapshotView, createSnapshotView, snapshotOptions, snapshotViewResponse, staleSnapshot, trackSnapshotNavigation } from './lib/snapshot-view.js';
 import { getPageRevision } from './lib/ref-locator.js';
 import { extractPageStructure, extractTableRows } from './lib/page-structure.js';
 import {
@@ -37,7 +37,7 @@ import {
   sanitizeFilename,
 } from './lib/downloads.js';
 import { extractPageImages } from './lib/images.js';
-import { extractDeterministic, validateSchema as validateExtractSchema } from './lib/extract.js';
+import { extractDeterministic, extractionEvidence, validateSchema as validateExtractSchema } from './lib/extract.js';
 import {
   resolveTracePath, tracePathFor, makeTraceFilename,
   listUserTraces, statTrace, deleteTrace, saveTrace, sweepOldTraces,
@@ -2073,6 +2073,7 @@ function createTabState(page, response) {
   });
   trackTabRequest(tabState, response);
   attachNavigationResponseTracker(tabState);
+  trackSnapshotNavigation(tabState);
   return tabState;
 }
 
@@ -6636,6 +6637,7 @@ app.post('/tabs/:tabId/evaluate', express.json({ limit: CONFIG.evaluateMaxBodySi
  *       Extracts structured data from the current page using a JSON Schema whose properties
  *       carry `x-ref` hints pointing at snapshot element refs (e.g. `e1`, `e2`).  
  *       Call `GET /tabs/{tabId}/snapshot` first to populate the ref table.
+ *       Refs from navigated or detached frames are excluded. Take a fresh snapshot after navigation.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -6754,20 +6756,21 @@ app.post('/tabs/:tabId/extract', express.json({ limit: '256kb' }), async (req, r
     const { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0;
 
-    if (!tabState.refs || tabState.refs.size === 0) {
+    const { refs, snapshot } = extractionEvidence(tabState);
+    if (refs.size === 0) {
       return res.status(409).json({
         error: 'no refs available -- call GET /tabs/:tabId/snapshot first to build the ref table',
-        snapshot: tabState.lastSnapshot || null,
+        snapshot,
       });
     }
 
     try {
-      const data = extractDeterministic({ schema, refs: tabState.refs });
+      const data = extractDeterministic({ schema, refs });
       log('info', 'extract', { reqId: req.reqId, tabId: req.params.tabId, userId, keys: Object.keys(data) });
       res.json({ ok: true, data });
     } catch (extractErr) {
       log('warn', 'extract failed', { reqId: req.reqId, error: extractErr.message });
-      res.status(422).json({ ok: false, error: extractErr.message, snapshot: tabState.lastSnapshot || null });
+      res.status(422).json({ ok: false, error: extractErr.message, snapshot });
     }
   } catch (err) {
     failuresTotal.labels(classifyError(err), 'extract').inc();

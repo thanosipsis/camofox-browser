@@ -116,6 +116,60 @@ describe('Navigation', () => {
     }
   });
 
+  test.each([
+    ['back', 409, 'Refresh Counter'],
+    ['forward', 422, 'Welcome to Page A'],
+    ['refresh', 409, 'Refresh Counter'],
+  ])('%s drops previous extraction text and expires snapshot cursors', async (operation, status, heading) => {
+    const client = createClient(serverUrl);
+    const { userId } = client;
+    try {
+      const { tabId } = await client.createTab(`${testSiteUrl}/refresh-test`);
+      if (operation !== 'refresh') await client.navigate(tabId, `${testSiteUrl}/pageA`);
+      if (operation === 'forward') await client.back(tabId);
+      await client.evaluate(tabId, 'document.body.innerHTML = "<button>Prior document</button>"');
+      const read = params => client.request('GET', `/tabs/${tabId}/snapshot?` + new URLSearchParams({ userId, ...params }));
+      const first = await read({ maxChars: 10 });
+      expect(first.hasMore).toBe(true);
+      const cursor = { snapshotId: first.snapshotId, offset: first.nextOffset };
+
+      await client[operation](tabId);
+      const schema = { type: 'object', properties: { name: { 'x-ref': 'e999' } }, required: ['name'] };
+      await expect(client.request('POST', `/tabs/${tabId}/extract`, { userId, schema }))
+        .rejects.toMatchObject({ status, data: { snapshot: null } });
+      await expect(read(cursor)).rejects.toMatchObject({ status: 409, data: { code: 'stale_snapshot' } });
+      const current = await read({ offset: first.nextOffset });
+      expect(current.snapshot).toContain(heading);
+      expect(current.snapshot).not.toContain('Prior document');
+      expect(current.snapshotId).not.toBe(first.snapshotId);
+    } finally {
+      await client.cleanup();
+    }
+  });
+
+  test('a page redirect invalidates extraction and returning to the URL cannot revive a cursor', async () => {
+    const client = createClient(serverUrl);
+    const { userId } = client;
+    try {
+      const { tabId } = await client.createTab(`${testSiteUrl}/pageA`);
+      const first = await client.getSnapshot(tabId);
+      expect(first.refsCount).toBeGreaterThan(0);
+      await client.evaluate(tabId, 'setTimeout(() => { location.href = "/refresh-test"; }, 0)');
+      const wait = await client.request('POST', `/tabs/${tabId}/wait`, { userId, selector: '#count', timeout: 5000 });
+      expect(wait.ready).toBe(true);
+      const schema = { type: 'object', properties: { name: { 'x-ref': 'e1' } } };
+      await expect(client.request('POST', `/tabs/${tabId}/extract`, { userId, schema }))
+        .rejects.toMatchObject({ status: 409, data: { snapshot: null } });
+      const back = await client.back(tabId);
+      expect(back.url).toBe(first.url);
+      const params = new URLSearchParams({ userId, mode: 'changed', snapshotId: first.snapshotId });
+      await expect(client.request('GET', `/tabs/${tabId}/snapshot?${params}`))
+        .rejects.toMatchObject({ status: 409, data: { code: 'stale_snapshot' } });
+    } finally {
+      await client.cleanup();
+    }
+  });
+
   test('navigate back', async () => {
     const client = createClient(serverUrl);
     
