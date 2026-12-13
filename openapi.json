@@ -1165,7 +1165,13 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "type": "object",
+                  "properties": {
+                    "inputsTruncated": {
+                      "type": "boolean",
+                      "description": "Present and true only when the shared deadline or 100-input cap leaves eligible input refs uninspected. Its absence does not guarantee completeness."
+                    }
+                  }
                 }
               }
             }
