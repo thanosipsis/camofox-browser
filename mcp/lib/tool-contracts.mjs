@@ -280,12 +280,12 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_actionables',
     description:
-      'List the clickable and fillable elements on a Camoufox page as candidate interaction targets, each with its ref.',
+      'List the clickable and fillable elements on a Camoufox page as candidate interaction targets, each with its ref. Discovery can be partial. Refresh the snapshot after page changes.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
-        limit: { type: 'number', description: 'Maximum candidates to return (default 200)' },
+        limit: { type: 'number', description: 'Maximum clickable candidates to return (default 100, up to 200)' },
       },
       required: ['tabId'],
     },

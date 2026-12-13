@@ -2,7 +2,7 @@ import { describe, test, expect } from '@jest/globals';
 import {
   SKIP_PATTERNS,
   normalizedAccessibleName,
-  annotateAriaSnapshotRefs,
+  addSnapshotRefs,
 } from '../../lib/aria-annotate.js';
 
 describe('normalizedAccessibleName', () => {
@@ -15,43 +15,30 @@ describe('normalizedAccessibleName', () => {
   });
 });
 
-describe('annotateAriaSnapshotRefs', () => {
-  test('returns input unchanged when no refs', () => {
-    const yaml = '- button "Go"';
-    expect(annotateAriaSnapshotRefs(yaml, new Map())).toBe(yaml);
-    expect(annotateAriaSnapshotRefs('', new Map())).toBe('');
+describe('addSnapshotRefs', () => {
+  test('leaves non-interactive rows and calendar controls alone', () => {
+    const yaml = '- paragraph "hello"\n- button "Calendar"';
+    const refs = new Map();
+    expect(addSnapshotRefs(yaml, refs, 500, { annotate: true })).toBe(yaml);
+    expect(refs.size).toBe(0);
+    expect(SKIP_PATTERNS.some(pattern => pattern.test('Calendar'))).toBe(true);
   });
 
-  test('annotates an interactive row that matches a ref', () => {
-    const yaml = '- heading "Welcome"\n- button "Submit"';
-    const refs = new Map([['e1', { role: 'button', name: 'Submit', nth: 0 }]]);
-    const out = annotateAriaSnapshotRefs(yaml, refs);
-    expect(out).toContain('- button "Submit" [e1]');
-    // non-interactive heading row left alone
-    expect(out).toContain('- heading "Welcome"');
-  });
-
-  test('disambiguates repeated role+name by nth', () => {
-    const yaml = '- link "Open"\n- link "Open"';
-    const refs = new Map([
+  test('annotates repeated controls in order and stops assigning refs at the cap', () => {
+    const yaml = '- link "Open"\n- link "Open"\n- button "Continue"';
+    const refs = new Map();
+    expect(addSnapshotRefs(yaml, refs, 2, { annotate: true })).toBe(
+      '- link "Open" [e1]\n- link "Open" [e2]\n- button "Continue"'
+    );
+    expect([...refs]).toEqual([
       ['e1', { role: 'link', name: 'Open', nth: 0 }],
       ['e2', { role: 'link', name: 'Open', nth: 1 }],
     ]);
-    const out = annotateAriaSnapshotRefs(yaml, refs).split('\n');
-    expect(out[0]).toBe('- link "Open" [e1]');
-    expect(out[1]).toBe('- link "Open" [e2]');
   });
 
-  test('skips date-picker / calendar noise rows', () => {
-    const yaml = '- button "Calendar"';
-    const refs = new Map([['e1', { role: 'button', name: 'Calendar', nth: 0 }]]);
-    expect(annotateAriaSnapshotRefs(yaml, refs)).toBe(yaml);
-    expect(SKIP_PATTERNS.some(p => p.test('Calendar'))).toBe(true);
-  });
-
-  test('does not annotate non-interactive roles', () => {
-    const yaml = '- paragraph "hello"';
-    const refs = new Map([['e1', { role: 'paragraph', name: 'hello', nth: 0 }]]);
-    expect(annotateAriaSnapshotRefs(yaml, refs)).toBe(yaml);
+  test('preserves the legacy placement for refs', () => {
+    const refs = new Map();
+    expect(addSnapshotRefs('- link "Open"', refs, 500, { annotate: true, legacy: true }))
+      .toBe('- link [e1] "Open"');
   });
 });

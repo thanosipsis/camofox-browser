@@ -46,10 +46,11 @@ import {
 import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { coalesceInflight } from './lib/inflight.js';
-import { INTERACTIVE_ROLES } from './lib/interactive-roles.js';
-import { SKIP_PATTERNS, normalizedAccessibleName, annotateAriaSnapshotRefs } from './lib/aria-annotate.js';
+import { normalizedAccessibleName } from './lib/aria-annotate.js';
+import { captureAriaSnapshot, emptyAriaCapture } from './lib/aria-snapshot.js';
 import { selectOption } from './lib/select-option.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
+import { waitForClickReadiness } from './lib/click-readiness.js';
 import { normalizeBrowserKey } from './lib/browser-key.js';
 import { createPageWithSessionRecovery } from './lib/new-page-recovery.js';
 import { resolveUploadPaths } from './lib/upload-paths.js';
@@ -198,27 +199,6 @@ app.use('/tabs/:tabId', fly.replayMiddleware(log));
 app.use(accessKeyMiddleware(CONFIG));
 
 const ALLOWED_URL_SCHEMES = ['http:', 'https:'];
-
-// Accessible control roles are defined in lib/interactive-roles.js.
-
-// SKIP_PATTERNS (date pickers / calendar widgets) now live in lib/aria-annotate.js.
-
-// Iframe support: URL patterns to SKIP (tracking, analytics, pixels)
-const IFRAME_SKIP_PATTERNS = [
-  /web-pixel/i, /analytics/i, /tracking/i, /gtm/i, /facebook/i,
-  /doubleclick/i, /google.*tag/i, /hotjar/i, /segment/i, /sentry/i,
-  /recaptcha/i, /gstatic/i, /app-bridge/i, /extensions\.shopifycdn/i,
-  // Bot-detection / anti-automation frames. These are short-lived and frequently
-  // DETACH mid-ariaSnapshot, which hangs buildRefs until the handler timeout (30s)
-  // and surfaces as a spurious 500 on the click/snapshot that triggered the rebuild.
-  // e.g. LinkedIn injects PerimeterX (px-iframe-*/px-captcha) on authenticated
-  // actions such as the connection-invite modal, so skipping these is required for
-  // those write flows to work.
-  /px-iframe/i, /px-captcha/i, /perimeterx/i, /\bcaptcha\b/i, /hcaptcha/i,
-  /arkose/i, /funcaptcha/i, /datadome/i,
-];
-const MAX_IFRAMES_TO_PROCESS = 8;
-const IFRAME_SNAPSHOT_TIMEOUT_MS = 3000;
 
 // timingSafeCompare and isLoopbackAddress imported from lib/auth.js
 const timingSafeCompare = _timingSafeCompare;
@@ -665,7 +645,6 @@ let _lastBrowserRestartAt = 0; // Timestamp of last browser relaunch (for stale 
 const sessions = new Map();
 
 const SESSION_TIMEOUT_MS = CONFIG.sessionTimeoutMs;
-const MAX_SNAPSHOT_NODES = 500;
 const TAB_INACTIVITY_MS = CONFIG.tabInactivityMs;
 const MAX_SESSIONS = CONFIG.maxSessions;
 const MAX_TABS_PER_SESSION = CONFIG.maxTabsPerSession;
@@ -2684,251 +2663,43 @@ async function extractGoogleSerp(page) {
   return { refs, snapshot: extracted.snapshot };
 }
 
-const REFRESH_READY_TIMEOUT_MS = 2500;
-
-async function buildRefs(page) {
-  const refs = new Map();
-  
-  if (!page || page.isClosed()) {
-    log('warn', 'buildRefs: page closed or invalid');
-    return refs;
-  }
-  
-  // Google SERP fast path -- skip ariaSnapshot entirely
+async function captureTabSnapshot(page, options = {}) {
+  if (!page || page.isClosed()) return emptyAriaCapture();
   const url = page.url();
-  if (isGoogleSerp(url)) {
-    const { refs: googleRefs } = await extractGoogleSerp(page);
-    return googleRefs;
-  }
-  
-  const start = Date.now();
-  
-  // Hard total timeout on the entire buildRefs operation
-  let timerId;
-  const timeoutPromise = new Promise((_, reject) => {
-    timerId = setTimeout(() => reject(new Error('buildRefs_timeout')), BUILDREFS_TIMEOUT_MS);
-  });
-  
-  try {
-    const result = await Promise.race([
-      _buildRefsInner(page, refs, start),
-      timeoutPromise
-    ]);
-    clearTimeout(timerId);
-    return result;
-  } catch (err) {
-    clearTimeout(timerId);
-    if (err.message === 'buildRefs_timeout') {
-      log('warn', 'buildRefs: total timeout exceeded', { elapsed: Date.now() - start });
-      return refs;
-    }
-    throw err;
-  }
+  const capture = isGoogleSerp(url)
+    ? await extractGoogleSerp(page)
+    : await captureAriaSnapshot(page, { timeoutMs: BUILDREFS_TIMEOUT_MS, log, ...options });
+  return page.isClosed() || page.url() !== url ? emptyAriaCapture() : capture;
 }
 
-async function _buildRefsInner(page, refs, start) {
-  await waitForPageReady(page, {
-    timeout: REFRESH_READY_TIMEOUT_MS,
-    waitForNetwork: false,
-    waitForHydration: false,
-    settleMs: 100,
-  });
-  
-  // Budget remaining time for ariaSnapshot
-  const elapsed = Date.now() - start;
-  const remaining = BUILDREFS_TIMEOUT_MS - elapsed;
-  if (remaining < 2000) {
-    log('warn', 'buildRefs: insufficient time for ariaSnapshot', { elapsed });
-    return refs;
+// A read can straddle a navigation (for example immediately after Enter).
+// Retry once within the original budget. Never retry across URLs for a click.
+async function readPageSnapshot(page, options = {}) {
+  const deadline = Date.now() + BUILDREFS_TIMEOUT_MS;
+  for (let attempt = 0; attempt < 2 && !page.isClosed(); attempt++) {
+    const url = page.url();
+    const timeoutMs = deadline - Date.now();
+    if (timeoutMs < 2000) break;
+    const { refs, snapshot } = await captureTabSnapshot(page, { ...options, timeoutMs });
+    const structure = snapshot ? attachStructureRefs(await extractPageStructure(page), refs) : null;
+    if (!page.isClosed() && page.url() === url) return { url, refs, snapshot, structure };
   }
-  
-  let ariaYaml;
-  try {
-    ariaYaml = await page.locator('body').ariaSnapshot({ timeout: Math.min(remaining - 1000, 5000) });
-  } catch (err) {
-    log('warn', 'ariaSnapshot failed, retrying');
-    const retryBudget = BUILDREFS_TIMEOUT_MS - (Date.now() - start);
-    if (retryBudget < 2000) return refs;
-    try {
-      ariaYaml = await page.locator('body').ariaSnapshot({ timeout: Math.min(retryBudget - 500, 5000) });
-    } catch (retryErr) {
-      log('warn', 'ariaSnapshot retry failed, returning empty refs', { error: retryErr.message });
-      return refs;
-    }
-  }
-  
-  if (!ariaYaml) {
-    log('warn', 'buildRefs: no aria snapshot');
-    return refs;
-  }
-  
-  const lines = ariaYaml.split('\n');
-  let refCounter = 1;
-  
-  // Track occurrences of each role+name combo for nth disambiguation
-  const seenCounts = new Map(); // "role:name" -> count
-  
-  for (const line of lines) {
-    if (refCounter > MAX_SNAPSHOT_NODES) break;
-    
-    const match = line.match(/^\s*-\s+(\w+)(?:\s+"([^"]*)")?/);
-    if (match) {
-      const [, role, name] = match;
-      const normalizedRole = role.toLowerCase();
-      
-      if (name && SKIP_PATTERNS.some(p => p.test(name))) continue;
-      
-      if (INTERACTIVE_ROLES.includes(normalizedRole)) {
-        const normalizedName = name || '';
-        const key = `${normalizedRole}:${normalizedName}`;
-        
-        // Get current count and increment
-        const nth = seenCounts.get(key) || 0;
-        seenCounts.set(key, nth + 1);
-        
-        const refId = `e${refCounter++}`;
-        refs.set(refId, { role: normalizedRole, name: normalizedName, nth });
-      }
-    }
-  }
-  
-  // --- IFRAME SUPPORT ---
-  // Process child frames to capture elements inside iframes (e.g., Stripe payment fields)
-  const iframeRemaining = BUILDREFS_TIMEOUT_MS - (Date.now() - start);
-  if (iframeRemaining > 2000 && refCounter <= MAX_SNAPSHOT_NODES) {
-    const childFrames = page.frames().filter(f => f !== page.mainFrame());
-    let iframesProcessed = 0;
-    
-    for (const frame of childFrames) {
-      if (iframesProcessed >= MAX_IFRAMES_TO_PROCESS) break;
-      if (refCounter > MAX_SNAPSHOT_NODES) break;
-      
-      const frameUrl = frame.url();
-      const frameName = frame.name();
-      
-      // Skip tracking/analytics iframes
-      if (IFRAME_SKIP_PATTERNS.some(p => p.test(frameUrl) || p.test(frameName))) continue;
-      // Skip about:blank and empty frames
-      if (!frameUrl || frameUrl === 'about:blank' || frameUrl === 'about:srcdoc') continue;
-      
-      try {
-        const frameYaml = await frame.locator('body').ariaSnapshot({ timeout: IFRAME_SNAPSHOT_TIMEOUT_MS });
-        if (!frameYaml || frameYaml.trim().length < 10) continue;
-        
-        // Check if frame has any interactive elements
-        const hasInteractive = INTERACTIVE_ROLES.some(role => {
-          const regex = new RegExp(`^\\s*-\\s+${role}`, 'im');
-          return regex.test(frameYaml);
-        });
-        if (!hasInteractive) continue;
-        
-        iframesProcessed++;
-        // Use a separate seenCounts for each iframe (nth is per-frame for locator resolution)
-        const frameSeenCounts = new Map();
-        
-        const frameLines = frameYaml.split('\n');
-        for (const line of frameLines) {
-          if (refCounter > MAX_SNAPSHOT_NODES) break;
-          
-          const match = line.match(/^\s*-\s+(\w+)(?:\s+"([^"]*)")?/);
-          if (match) {
-            const [, role, name] = match;
-            const normalizedRole = role.toLowerCase();
-            if (name && SKIP_PATTERNS.some(p => p.test(name))) continue;
-            
-            if (INTERACTIVE_ROLES.includes(normalizedRole)) {
-              const normalizedName = name || '';
-              const key = `${normalizedRole}:${normalizedName}`;
-              const nth = frameSeenCounts.get(key) || 0;
-              frameSeenCounts.set(key, nth + 1);
-              
-              const refId = `e${refCounter++}`;
-              refs.set(refId, { role: normalizedRole, name: normalizedName, nth, frameName: frameName || null, frameUrl });
-            }
-          }
-        }
-        
-        log('debug', 'buildRefs: processed iframe', { frameName, frameUrl: frameUrl.slice(0, 80), refs: refCounter - 1 });
-      } catch (err) {
-        // Frame might have navigated away or be inaccessible — skip silently
-        log('debug', 'buildRefs: iframe snapshot failed', { frameName, error: err.message?.slice(0, 80) });
-      }
-    }
-    
-    if (iframesProcessed > 0) {
-      log('info', 'buildRefs: processed iframes', { count: iframesProcessed, totalRefs: refCounter - 1 });
-    }
-  }
-  
+  return { url: page.url(), ...emptyAriaCapture(), structure: null };
+}
+
+async function buildRefs(page, { settleMs = 100 } = {}) {
+  const { refs } = await captureTabSnapshot(page, { settleMs, includeSnapshot: false });
   return refs;
 }
 
 async function getAriaSnapshot(page) {
-  if (!page || page.isClosed()) {
-    return null;
-  }
-  await waitForPageReady(page, {
-    timeout: REFRESH_READY_TIMEOUT_MS,
-    waitForNetwork: false,
-    waitForHydration: false,
+  const { snapshot } = await captureAriaSnapshot(page, {
+    timeoutMs: requestTimeoutMs(),
     settleMs: 100,
+    collectRefs: false,
+    log,
   });
-  let mainYaml;
-  try {
-    mainYaml = await page.locator('body').ariaSnapshot({ timeout: 5000 });
-  } catch (err) {
-    log('warn', 'getAriaSnapshot failed', { error: err.message });
-    return null;
-  }
-  
-  if (!mainYaml) return null;
-  
-  // --- IFRAME SUPPORT ---
-  // Append accessible iframe content to the snapshot YAML
-  const childFrames = page.frames().filter(f => f !== page.mainFrame());
-  const iframeYamls = [];
-  let iframesProcessed = 0;
-  
-  for (const frame of childFrames) {
-    if (iframesProcessed >= MAX_IFRAMES_TO_PROCESS) break;
-    
-    const frameUrl = frame.url();
-    const frameName = frame.name();
-    
-    // Skip tracking/analytics iframes
-    if (IFRAME_SKIP_PATTERNS.some(p => p.test(frameUrl) || p.test(frameName))) continue;
-    if (!frameUrl || frameUrl === 'about:blank' || frameUrl === 'about:srcdoc') continue;
-    
-    try {
-      const frameYaml = await frame.locator('body').ariaSnapshot({ timeout: IFRAME_SNAPSHOT_TIMEOUT_MS });
-      if (!frameYaml || frameYaml.trim().length < 10) continue;
-      
-      // Only include frames with interactive elements
-      const hasInteractive = INTERACTIVE_ROLES.some(role => {
-        const regex = new RegExp(`^\\s*-\\s+${role}`, 'im');
-        return regex.test(frameYaml);
-      });
-      if (!hasInteractive) continue;
-      
-      iframesProcessed++;
-      // Derive a human-readable label from frame name or URL
-      let label = frameName || '';
-      if (!label) {
-        try { label = new URL(frameUrl).hostname; } catch { label = 'iframe'; }
-      }
-      // Clean up Shopify-style frame names for readability
-      label = label.replace(/card-fields-/, '').replace(/-[a-z0-9]{10,}$/, '');
-      
-      iframeYamls.push(`- iframe "${label}":\n${frameYaml.split('\n').map(l => '  ' + l).join('\n')}`);
-    } catch {
-      // Frame inaccessible — skip
-    }
-  }
-  
-  if (iframeYamls.length > 0) {
-    return mainYaml + '\n' + iframeYamls.join('\n');
-  }
-  return mainYaml;
+  return snapshot;
 }
 
 // Precondition check for click-by-ref: rebuild refs, then confirm the target
@@ -2936,16 +2707,16 @@ async function getAriaSnapshot(page) {
 // Returns null when the target still matches (proceed), or a structured
 // mismatch result (with a fresh annotated snapshot) when it no longer does.
 async function semanticTargetMismatchResult(tabState, ref, expectedRole, expectedAccessibleName) {
-  const ariaYaml = await getAriaSnapshot(tabState.page);
-  tabState.refs = await refreshTabRefs(tabState, { reason: 'semantic_precondition' });
-  const current = tabState.refs.get(ref);
+  const { refs, snapshot } = await captureTabSnapshot(tabState.page);
+  tabState.refs = refs;
+  const current = refs.get(ref);
   const roleMatches = !expectedRole || current?.role === expectedRole;
   const nameMatches = expectedAccessibleName === undefined
     || normalizedAccessibleName(current?.name) === normalizedAccessibleName(expectedAccessibleName);
-  if (roleMatches && nameMatches) return null;
+  if (current && roleMatches && nameMatches) return null;
 
-  const snapshot = annotateAriaSnapshotRefs(ariaYaml, tabState.refs);
   tabState.lastSnapshot = snapshot;
+  tabState.lastStructure = null;
   return {
     ok: false,
     code: 'semantic_target_mismatch',
@@ -2959,8 +2730,8 @@ async function semanticTargetMismatchResult(tabState, ref, expectedRole, expecte
     },
     actual: current ? { role: current.role, accessibleName: current.name } : null,
     url: tabState.page.url(),
-    snapshot,
-    refsCount: tabState.refs.size,
+    snapshot: snapshot || '',
+    refsCount: refs.size,
   };
 }
 
@@ -3041,7 +2812,7 @@ function actionableName(value) {
 // combobox elements paired with their current refs. This is discovery
 // metadata only -- the selected ref is re-resolved in the interaction route,
 // so this single document pass cannot authorize a stale click.
-async function actionablesForRefs(page, refs, { limit = 200 } = {}) {
+async function actionablesForRefs(page, refs, limit, deadline) {
   const actionableRoles = new Set(['link', 'button', 'combobox']);
   const refsByRoleAndName = new Map();
   for (const [ref, info] of refs) {
@@ -3105,21 +2876,23 @@ async function actionablesForRefs(page, refs, { limit = 200 } = {}) {
 
   // Some dynamic pages expose an AX link name that differs from its DOM text
   // (Google result cards are one example). Preserve the fast one-pass matching
-  // above, but when it produced too few candidates, resolve only unmatched AX
-  // refs individually. The same fallback runs again immediately before an
-  // interaction, so this remains discovery metadata rather than authorization.
+  // above. For unmatched refs, evaluateAll on the nth locator returns an
+  // empty list immediately when a control disappeared. Never wait for each
+  // old control to reappear during discovery.
   if (actionables.length < 8) {
     for (const [ref, info] of refs) {
-      if (actionables.length >= limit || matchedRefs.has(ref) || info.frameName || info.frameUrl || !actionableRoles.has(info.role)) continue;
+      if (actionables.length >= limit || performance.now() >= deadline) break;
+      if (matchedRefs.has(ref) || info.frameName || info.frameUrl || !actionableRoles.has(info.role)) continue;
       try {
-        const metadata = await refToLocator(page, ref, refs).evaluate((element) => {
+        const metadata = await refToLocator(page, ref, refs).evaluateAll(([element]) => {
+          if (!element) return null;
           const tag = element.tagName.toLowerCase();
           const rect = element.getBoundingClientRect();
           const style = window.getComputedStyle(element);
           if (!(rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth) || style.visibility === 'hidden' || style.display === 'none') return null;
           const anchor = element instanceof HTMLAnchorElement ? element : null;
           return { tag, href: anchor?.href || '', disabled: element.matches(':disabled,[aria-disabled="true"]'), inForm: Boolean(element.closest('form')), download: Boolean(anchor?.hasAttribute('download')) };
-        }, undefined, { timeout: 1_000 });
+        });
         if (!metadata) continue;
         matchedRefs.add(ref);
         actionables.push({ ref, label: info.name, role: info.role, ...metadata, visible: true });
@@ -3135,15 +2908,16 @@ async function actionablesForRefs(page, refs, { limit = 200 } = {}) {
 // targetId (hash of a document-scoped opaque identity token) so a caller can
 // tell whether an input field is the same element across snapshots, plus
 // bounded visibility/sensitivity metadata. Main-document only.
-async function inputsForRefs(page, refs, { limit = 100 } = {}) {
+async function inputsForRefs(page, refs, deadline) {
   const inputs = [];
   for (const [ref, info] of refs) {
-    if (inputs.length >= limit) break;
+    if (inputs.length >= 100 || performance.now() >= deadline) break;
     // Input metadata only covers the main document. Frame-local metadata must not leave the browser process.
     if (info.frameName || info.frameUrl || !['textbox', 'searchbox', 'combobox'].includes(info.role)) continue;
     const locator = refToLocator(page, ref, refs);
     try {
-      const input = await locator.evaluate((element) => {
+      const input = await locator.evaluateAll(([element]) => {
+        if (!element) return null;
         const tag = element.tagName.toLowerCase();
         const nativeInput = element instanceof HTMLInputElement;
         const textarea = element instanceof HTMLTextAreaElement;
@@ -3227,7 +3001,7 @@ async function inputsForRefs(page, refs, { limit = 100 } = {}) {
             sensitiveSignals,
           },
         };
-      }, undefined, { timeout: 1_000 });
+      });
       if (input?.state.visible) {
         const { identityToken, ...metadata } = input;
         const targetId = crypto.createHash('sha256')
@@ -3243,38 +3017,32 @@ async function inputsForRefs(page, refs, { limit = 100 } = {}) {
 }
 
 async function refreshTabRefs(tabState, options = {}) {
-  const {
-    reason = 'refresh',
-    timeoutMs = null,
-    preserveExistingOnEmpty = true,
-  } = options;
-
-  const beforeUrl = tabState.page?.url?.() || '';
-  const existingRefs = tabState.refs instanceof Map ? tabState.refs : new Map();
-  const refreshPromise = buildRefs(tabState.page);
-
-  let refreshedRefs;
-  if (timeoutMs) {
-    const timeoutLabel = `${reason}_refs_timeout`;
-    refreshedRefs = await Promise.race([
-      refreshPromise,
-      new Promise((_, reject) => setTimeout(() => reject(new Error(timeoutLabel)), timeoutMs)),
-    ]);
-  } else {
-    refreshedRefs = await refreshPromise;
+  const { reason = 'refresh', timeoutMs = null, settleMs = 100 } = options;
+  let timer;
+  try {
+    const refresh = buildRefs(tabState.page, { settleMs });
+    const refs = timeoutMs
+      ? await Promise.race([
+        refresh,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${reason}_refs_timeout`)), timeoutMs);
+        }),
+      ])
+      : await refresh;
+    if (refs.size === 0) {
+      tabState.refs = refs;
+      tabState.lastSnapshot = null;
+      tabState.lastStructure = null;
+    }
+    return refs;
+  } catch (err) {
+    tabState.refs = new Map();
+    tabState.lastSnapshot = null;
+    tabState.lastStructure = null;
+    throw err;
+  } finally {
+    clearTimeout(timer);
   }
-
-  const afterUrl = tabState.page?.url?.() || beforeUrl;
-  if (preserveExistingOnEmpty && refreshedRefs.size === 0 && existingRefs.size > 0 && beforeUrl === afterUrl) {
-    log('warn', 'preserving previous refs after empty rebuild', {
-      reason,
-      url: afterUrl,
-      previousRefs: existingRefs.size,
-    });
-    return existingRefs;
-  }
-
-  return refreshedRefs;
 }
 
 
@@ -4246,7 +4014,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
  *   get:
  *     tags: [Content]
  *     summary: Accessibility snapshot
- *     description: Returns accessibility tree with element refs. Supports pagination via offset.
+ *     description: Returns accessibility tree text and element refs from the same capture. An unavailable capture returns empty text and no refs. Supports pagination via offset.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4390,21 +4158,19 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
         return response;
       }
       
-      tabState.refs = await refreshTabRefs(tabState, { reason: 'snapshot' });
-      const ariaYaml = await getAriaSnapshot(tabState.page);
-      const structure = attachStructureRefs(await extractPageStructure(tabState.page), tabState.refs);
-      let annotatedYaml = annotateAriaSnapshotRefs(ariaYaml || '', tabState.refs);
-      
+      const { url: capturedUrl, refs, snapshot, structure } = await readPageSnapshot(tabState.page);
+      const annotatedYaml = snapshot || '';
+      tabState.refs = refs;
       tabState.lastSnapshot = annotatedYaml;
       tabState.lastStructure = structure;
       if (annotatedYaml) snapshotBytes.labels('full').observe(Buffer.byteLength(annotatedYaml, 'utf8'));
       const win = windowSnapshot(annotatedYaml, 0);
 
       const response = {
-        url: tabState.page.url(),
+        url: capturedUrl,
         snapshot: win.text,
         structure,
-        refsCount: tabState.refs.size,
+        refsCount: refs.size,
         truncated: win.truncated,
         totalChars: win.totalChars,
         hasMore: win.hasMore,
@@ -4416,7 +4182,7 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
         response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
       }
       if (req.query.annotateScreenshot === 'true') {
-        response.screenshotAnnotations = await getRefAnnotations(tabState.page, tabState.refs);
+        response.screenshotAnnotations = await getRefAnnotations(tabState.page, refs);
       }
 
       return response;
@@ -4502,7 +4268,7 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
  *   get:
  *     tags: [Content]
  *     summary: List actionable elements and text inputs
- *     description: Discovery metadata for the current page. Returns visible link/button/combobox candidates (each paired with its ref) and visible text inputs (each with a stable targetId plus visibility and sensitivity signals). This is candidate discovery only — the selected ref is re-resolved in the interaction route before acting.
+ *     description: Discovery metadata for the current page. Returns visible link/button/combobox candidates (each paired with its ref) and visible text inputs (each with a stable targetId plus visibility and sensitivity signals). Discovery skips missing refs and can return partial results when its lookup budget expires. Take a fresh snapshot after a page change. Interaction routes resolve the selected ref again.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4556,10 +4322,12 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
     const result = await withUserLimit(userId, () => withTabLock(req.params.tabId, async () => {
       const { tabState } = found;
       tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+      const deadline = performance.now() + Math.min(1000, HANDLER_TIMEOUT_MS / 2);
+      const { page, refs } = tabState;
       return {
-        url: tabState.page.url(),
-        actionables: await actionablesForRefs(tabState.page, tabState.refs, { limit }),
-        inputs: await inputsForRefs(tabState.page, tabState.refs),
+        url: page.url(),
+        actionables: await actionablesForRefs(page, refs, limit, deadline),
+        inputs: await inputsForRefs(page, refs, deadline),
       };
     }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
     res.json(result);
@@ -4715,7 +4483,7 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *   post:
  *     tags: [Interaction]
  *     summary: Click an element
- *     description: Click by element ref, CSS selector, or coordinates.
+ *     description: Click by element ref, CSS selector, or coordinates. Regular ref and selector clicks use a bounded wait for transient page content before refreshing refs.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4987,15 +4755,15 @@ app.post('/tabs/:tabId/click', async (req, res) => {
         const newUrl = tabState.page.url();
         tabState.visitedUrls.add(newUrl);
         return { ok: true, url: newUrl, refsAvailable: false };
-      } else {
-        await tabState.page.waitForTimeout(500);
       }
+
+      await waitForClickReadiness(tabState.page, remainingBudget());
       tabState.lastSnapshot = null;
       // buildRefs after click -- use remaining budget (min 2s) so we don't blow the handler timeout.
       // If it times out, return without refs (caller's next /snapshot will rebuild them).
       const postClickBudget = Math.max(2000, remainingBudget());
       try {
-        tabState.refs = await refreshTabRefs(tabState, { reason: 'post_click', timeoutMs: postClickBudget });
+        tabState.refs = await refreshTabRefs(tabState, { reason: 'post_click', timeoutMs: postClickBudget, settleMs: 0 });
       } catch (e) {
         if (e.message === 'post_click_refs_timeout' || e.message === 'buildRefs_timeout') {
           log('warn', 'post-click buildRefs timed out, returning without refs', { budget: postClickBudget, elapsed: Date.now() - clickStart });
@@ -8285,7 +8053,7 @@ app.post('/navigate', async (req, res) => {
  *   get:
  *     tags: [Legacy]
  *     summary: Snapshot (OpenClaw format)
- *     description: Snapshot with targetId/userId as query params.
+ *     description: Snapshot with targetId/userId as query params. Snapshot text and refs come from the same capture. An unavailable capture returns empty text and no refs.
  *     deprecated: true
  *     parameters:
  *       - name: targetId
@@ -8383,33 +8151,9 @@ app.get('/snapshot', async (req, res) => {
       return res.json(response);
     }
     
-    tabState.refs = await buildRefs(tabState.page);
-    
-    const ariaYaml = await getAriaSnapshot(tabState.page);
-    const structure = attachStructureRefs(await extractPageStructure(tabState.page), tabState.refs);
-    let annotatedYaml = ariaYaml || '';
-    if (annotatedYaml && tabState.refs.size > 0) {
-      const refsByKey = new Map();
-      for (const [refId, el] of tabState.refs) {
-        const key = `${el.role}:${el.name || ''}`;
-        if (!refsByKey.has(key)) refsByKey.set(key, refId);
-      }
-      
-      const lines = annotatedYaml.split('\n');
-      annotatedYaml = lines.map(line => {
-        const match = line.match(/^(\s*)-\s+(\w+)(?:\s+"([^"]*)")?/);
-        if (match) {
-          const [, indent, role, name] = match;
-          const key = `${role}:${name || ''}`;
-          const refId = refsByKey.get(key);
-          if (refId) {
-            return line.replace(/^(\s*-\s+\w+)/, `$1 [${refId}]`);
-          }
-        }
-        return line;
-      }).join('\n');
-    }
-    
+    const { url: capturedUrl, refs, snapshot, structure } = await readPageSnapshot(tabState.page, { legacy: true });
+    const annotatedYaml = snapshot || '';
+    tabState.refs = refs;
     tabState.lastSnapshot = annotatedYaml;
     tabState.lastStructure = structure;
     if (annotatedYaml) snapshotBytes.labels('full').observe(Buffer.byteLength(annotatedYaml, 'utf8'));
@@ -8419,10 +8163,10 @@ app.get('/snapshot', async (req, res) => {
       ok: true,
       format: 'aria',
       targetId,
-      url: tabState.page.url(),
+      url: capturedUrl,
       snapshot: win.text,
       structure,
-      refsCount: tabState.refs.size,
+      refsCount: refs.size,
       truncated: win.truncated,
       totalChars: win.totalChars,
       hasMore: win.hasMore,
@@ -8449,7 +8193,7 @@ app.get('/snapshot', async (req, res) => {
  *   post:
  *     tags: [Legacy]
  *     summary: Combined action (OpenClaw format)
- *     description: Routes to click/type/scroll/press/etc based on "kind" parameter.
+ *     description: Routes to click/type/scroll/press/etc based on "kind" parameter. Clicks use a bounded wait for transient page content before refreshing refs.
  *     deprecated: true
  *     requestBody:
  *       required: true
@@ -8555,8 +8299,12 @@ app.post('/act', async (req, res) => {
             await doClick(selector, false);
           }
           
-          await tabState.page.waitForTimeout(500);
-          tabState.refs = await buildRefs(tabState.page);
+          await waitForClickReadiness(tabState.page);
+          tabState.refs = await refreshTabRefs(tabState, {
+            reason: 'post_click',
+            settleMs: 0,
+            preserveExistingOnEmpty: false,
+          });
           return { ok: true, targetId, url: tabState.page.url() };
         }
         

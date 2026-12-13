@@ -831,7 +831,7 @@
           "Content"
         ],
         "summary": "Accessibility snapshot",
-        "description": "Returns accessibility tree with element refs. Supports pagination via offset.",
+        "description": "Returns accessibility tree text and element refs from the same capture. An unavailable capture returns empty text and no refs. Supports pagination via offset.",
         "parameters": [
           {
             "name": "tabId",
@@ -1009,7 +1009,7 @@
           "Content"
         ],
         "summary": "List actionable elements and text inputs",
-        "description": "Discovery metadata for the current page. Returns visible link/button/combobox candidates (each paired with its ref) and visible text inputs (each with a stable targetId plus visibility and sensitivity signals). This is candidate discovery only — the selected ref is re-resolved in the interaction route before acting.",
+        "description": "Discovery metadata for the current page. Returns visible link/button/combobox candidates (each paired with its ref) and visible text inputs (each with a stable targetId plus visibility and sensitivity signals). Discovery skips missing refs and can return partial results when its lookup budget expires. Take a fresh snapshot after a page change. Interaction routes resolve the selected ref again.",
         "parameters": [
           {
             "name": "tabId",
@@ -1226,7 +1226,7 @@
           "Interaction"
         ],
         "summary": "Click an element",
-        "description": "Click by element ref, CSS selector, or coordinates.",
+        "description": "Click by element ref, CSS selector, or coordinates. Regular ref and selector clicks use a bounded wait for transient page content before refreshing refs.",
         "parameters": [
           {
             "name": "tabId",
@@ -3896,7 +3896,7 @@
           "Legacy"
         ],
         "summary": "Snapshot (OpenClaw format)",
-        "description": "Snapshot with targetId/userId as query params.",
+        "description": "Snapshot with targetId/userId as query params. Snapshot text and refs come from the same capture. An unavailable capture returns empty text and no refs.",
         "deprecated": true,
         "parameters": [
           {
@@ -3981,7 +3981,7 @@
           "Legacy"
         ],
         "summary": "Combined action (OpenClaw format)",
-        "description": "Routes to click/type/scroll/press/etc based on \"kind\" parameter.",
+        "description": "Routes to click/type/scroll/press/etc based on \"kind\" parameter. Clicks use a bounded wait for transient page content before refreshing refs.",
         "deprecated": true,
         "requestBody": {
           "required": true,
