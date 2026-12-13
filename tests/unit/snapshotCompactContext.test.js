@@ -102,3 +102,94 @@ describe('compact context for repeated controls', () => {
     expect(scoped.text).toBe('  - listitem [e1]:\n    - button "Buy" [e2]');
   });
 });
+
+describe('announcements in compact views', () => {
+  test('keeps alert dialog messages and reports changes to them', () => {
+    const page = capture([
+      '- main:',
+      '  - dialog "Help":',
+      '    - paragraph: General introduction',
+      '  - alertdialog "Confirm":',
+      '    - paragraph:',
+      '      - text: The move',
+      '      - strong: cannot',
+      '      - text: be undone.',
+      '    - button "Continue"',
+      '    - button "Cancel"',
+      '  - paragraph: Footer',
+    ]);
+    const base = createSnapshotView(page, { mode: 'compact' });
+    expect(base.text).toBe(page.snapshot.replace('    - paragraph: General introduction\n', '')
+      .replace('\n  - paragraph: Footer', ''));
+    const updated = { ...page, snapshot: page.snapshot.replace('cannot', 'can') };
+    const changed = createSnapshotView(updated, { mode: 'changed', snapshotId: base.id }, base);
+    expect(changed.snapshotKind).toBe('delta');
+    expect(changed.text).toBe('-       - strong: cannot\n+       - strong: can');
+  });
+
+  test('keeps repeated item names across one inline or nested announcement', () => {
+    const page = capture([
+      '- main:',
+      '  - article:',
+      '    - paragraph: District A',
+      '    - status: Ready',
+      '    - button "Choose"',
+      '  - article:',
+      '    - paragraph: District B',
+      '    - alert:',
+      '      - paragraph: Sold out',
+      '    - button "Choose" [disabled]',
+      '  - article:',
+      '    - paragraph: District C',
+      '    - button "Choose"',
+      '  - paragraph: Footer',
+    ]);
+    const base = createSnapshotView(page, { mode: 'compact' });
+    expect(base.text).toBe(page.snapshot.replace('\n  - paragraph: Footer', ''));
+    const updated = { ...page, snapshot: page.snapshot.replace('District B', 'District D') };
+    const changed = createSnapshotView(updated, { mode: 'changed', snapshotId: base.id }, base);
+    expect(changed.text).toBe('-     - paragraph: District B\n+     - paragraph: District D');
+    const same = { ...updated, snapshot: updated.snapshot.replace('Footer', 'Other') };
+    expect(createSnapshotView(same, { mode: 'changed', snapshotId: changed.id }, changed))
+      .toMatchObject({ snapshotKind: 'unchanged', text: '' });
+  });
+
+  test('bounds nested dialog copy without cutting a row or hiding late alerts and actions', () => {
+    const message = 'Changes both records' + ' Read these details'.repeat(25);
+    const page = capture([
+      '- \'alertdialog "Action: confirm"\':',
+      '  - link "Details":',
+      '    - /url: /' + 'q'.repeat(1200),
+      '  - paragraph: ' + message,
+      '  - group:',
+      '    - paragraph: ' + 'x'.repeat(600),
+      '    - paragraph: Further details',
+      '  - status: Waiting',
+      '  - alert: New warning',
+      '  - button "Cancel"',
+      '- paragraph: Unrelated copy',
+      '- alertdialog "Review":',
+      '  - paragraph: Separate message',
+    ]);
+    const view = createSnapshotView(page, { mode: 'compact' });
+    expect(view.text).toContain(message);
+    expect(view.text).not.toMatch(/\/url|group:|xxx|Further details|Unrelated copy/);
+    expect(view.text).toContain('  - status: Waiting\n  - alert: New warning\n  - button "Cancel" [e2]');
+    expect(view.text).toContain('Separate message');
+  });
+
+  test('never skips announcements across ungrouped text, distinct items, or multiple siblings', () => {
+    const text = compact([
+      '- main:',
+      '  - paragraph: Intro', '  - alert: Important', '  - button "Go"',
+      '  - paragraph: Aside', '  - status: Loaded', '  - button "Go"',
+      '  - article:', '    - paragraph: Previous item',
+      '  - article:', '    - status: Ready', '    - button "Go"',
+      '  - article:', '    - paragraph: Extra A', '    - alert: Wait', '    - status: Ready', '    - button "Go"',
+      '  - article:', '    - paragraph: Extra B', '    - status: Ready', '    - alert: Wait', '    - button "Go"',
+    ]);
+    expect(text).not.toContain('paragraph:');
+    expect(text.match(/- (?:alert|status):/g)).toHaveLength(7);
+    expect(text.match(/- button "Go"/g)).toHaveLength(5);
+  });
+});
