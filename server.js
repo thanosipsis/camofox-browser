@@ -50,6 +50,7 @@ import {
 import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { cancelInflight, cancelSessionCreations, coalesceInflight, withTimeout } from './lib/inflight.js';
+import { TabLock } from './lib/tab-lock.js';
 import { createUserConcurrency } from './lib/user-concurrency.js';
 import { normalizedAccessibleName } from './lib/aria-annotate.js';
 import { getFrameRevision, isSameUniqueRef, refLocator } from './lib/ref-locator.js';
@@ -627,92 +628,22 @@ const MAX_CONSECUTIVE_TIMEOUTS = 3;
 const TAB_LOCK_TIMEOUT_MS = 35000; // Must be > HANDLER_TIMEOUT_MS so active op times out first
 const EVALUATE_MAX_TIMEOUT_MS = 15 * 60 * 1000; // ceiling for a caller's evaluate timeoutMs
 
-
-
-// Proper mutex for tab serialization. The old Promise-chain lock on timeout proceeded
-// WITHOUT the lock, allowing concurrent Playwright operations that corrupt CDP state.
-class TabLock {
-  constructor() {
-    this.queue = [];
-    this.active = false;
-  }
-
-  acquire(timeoutMs) {
-    return new Promise((resolve, reject) => {
-      const entry = { resolve, reject, timer: null };
-      entry.timer = setTimeout(() => {
-        const idx = this.queue.indexOf(entry);
-        if (idx !== -1) this.queue.splice(idx, 1);
-        tabLockTimeoutsTotal.inc();
-        refreshTabLockQueueDepth();
-        reject(new Error('Tab lock queue timeout'));
-      }, timeoutMs);
-      this.queue.push(entry);
-      refreshTabLockQueueDepth();
-      this._tryNext();
-    });
-  }
-
-  release() {
-    this.active = false;
-    this._tryNext();
-    refreshTabLockQueueDepth();
-  }
-
-  _tryNext() {
-    if (this.active || this.queue.length === 0) return;
-    this.active = true;
-    const entry = this.queue.shift();
-    clearTimeout(entry.timer);
-    refreshTabLockQueueDepth();
-    entry.resolve();
-  }
-
-  drain() {
-    this.active = true;
-    for (const entry of this.queue) {
-      clearTimeout(entry.timer);
-      entry.reject(new Error('Tab destroyed'));
-    }
-    this.queue = [];
-    refreshTabLockQueueDepth();
-  }
-}
-
 // Per-tab locks to serialize operations on the same tab
 const tabLocks = new Map(); // tabId -> TabLock
 
 function getTabLock(tabId) {
-  if (!tabLocks.has(tabId)) tabLocks.set(tabId, new TabLock());
+  if (!tabLocks.has(tabId)) {
+    tabLocks.set(tabId, new TabLock({
+      queueTimeoutMs: TAB_LOCK_TIMEOUT_MS,
+      onQueueTimeout: () => tabLockTimeoutsTotal.inc(),
+      onDepthChange: refreshTabLockQueueDepth,
+    }));
+  }
   return tabLocks.get(tabId);
 }
 
-// Timeout is INSIDE the lock so each operation gets its full budget
-// regardless of how long it waited in the queue. When an operation times out we
-// keep its lock held until the underlying promise actually settles, so later
-// queued work cannot overlap with a still-running (zombie) Playwright operation
-// and corrupt CDP state.
-async function withTabLock(tabId, operation, timeoutMs = HANDLER_TIMEOUT_MS, onTimeout) {
-  const lock = getTabLock(tabId);
-  await lock.acquire(TAB_LOCK_TIMEOUT_MS);
-  const operationPromise = Promise.resolve().then(operation);
-  let releaseOnSettlement = false;
-  try {
-    return await withTimeout(operationPromise, timeoutMs, 'action');
-  } catch (err) {
-    if (isTimeoutError(err)) {
-      // Do not release until the real operation finishes; let it drain the lock.
-      releaseOnSettlement = true;
-      operationPromise.finally(() => lock.release()).catch(() => {});
-    }
-    if (onTimeout && isTimeoutError(err)) {
-      await onTimeout();
-      throw Object.assign(err, { code: 'tab_timeout', statusCode: 410 });
-    }
-    throw err;
-  } finally {
-    if (!releaseOnSettlement) lock.release();
-  }
+function withTabLock(tabId, operation, timeoutMs = HANDLER_TIMEOUT_MS, onTimeout) {
+  return getTabLock(tabId).run(operation, timeoutMs, onTimeout);
 }
 
 function requestTimeoutMs(baseMs = HANDLER_TIMEOUT_MS) {
