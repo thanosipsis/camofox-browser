@@ -3834,7 +3834,8 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
     log('error', 'navigate failed', { reqId: req.reqId, tabId, error: err.message });
     const is400 = err.message && (err.message.startsWith('Blocked URL scheme') || err.message === 'url or macro required');
     if (is400) {
-      return res.status(400).json({ error: safeError(err) });
+      const error = err.message === 'url or macro required' ? 'url or macro required' : 'Blocked URL scheme (only http/https allowed)';
+      return res.status(400).json({ error });
     }
     // SSL certificate errors — site has a bad/self-signed cert. Non-retriable.
     const isSslError = err.message && (
