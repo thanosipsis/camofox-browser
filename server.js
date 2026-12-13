@@ -64,6 +64,7 @@ import { selectOption } from './lib/select-option.js';
 import { typeIntoPage, TypeTimeoutError, typeValidationError } from './lib/type-interaction.js';
 import { visibleSelectorCandidate } from './lib/visible-selector.js';
 import { activateButton, activationError } from './lib/keyboard-activation.js';
+import { clickSnapshotError, clickSnapshotGuard } from './lib/click-snapshot.js';
 import { clickFormError, matchesClickForm } from './lib/click-form.js';
 import { waitForClickReadiness } from './lib/click-readiness.js';
 import { MAX_PAGE_WAIT_TIMEOUT_MS, SELECTOR_WAIT_STATES, navigatePage, waitForPageReady } from './lib/page-readiness.js';
@@ -2148,11 +2149,12 @@ function attachPopupHandler(page, userId, sessionKey) {
   });
 }
 
-function observeTabClick(session, tabState) {
+function observeTabClick(session, tabState, beforeDispatch) {
   return createClickObserver(
     tabState,
     ({ tabId, state }) => !session._closing && findTab(session, tabId)?.tabState === state,
     () => isEvaluating(tabState, Date.now()),
+    beforeDispatch,
   );
 }
 
@@ -2601,11 +2603,14 @@ async function getAriaSnapshot(page) {
 
 // Bind guarded clicks to one current element in the original frame/document.
 // A strict lookup also rejects duplicates that were omitted from the snapshot.
-async function guardedClickTarget(tabState, ref, expected, remainingBudget) {
+async function guardedClickTarget(tabState, ref, expected, remainingBudget, checkSnapshot) {
   const { role: expectedRole, accessibleName: expectedAccessibleName, formMethod } = expected;
   const { page, refs: previousRefs } = tabState;
   const { refs, snapshot } = await captureTabSnapshot(page);
-  tabState.refs = refs;
+  // A bound click still needs the observed ref map for its last check, just
+  // before the observer clears the snapshot and dispatches the pinned input.
+  checkSnapshot?.();
+  if (!checkSnapshot) tabState.refs = refs;
   const current = refs.get(ref);
   const roleMatches = !expectedRole || current?.role === expectedRole;
   const nameMatches = expectedAccessibleName === undefined
@@ -2622,6 +2627,10 @@ async function guardedClickTarget(tabState, ref, expected, remainingBudget) {
     }
   }
 
+  if (checkSnapshot) {
+    checkSnapshot();
+    tabState.refs = refs;
+  }
   tabState.lastSnapshot = snapshot;
   tabState.lastStructure = null;
   return {
@@ -4278,6 +4287,10 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *               expected_accessible_name:
  *                 type: string
  *                 description: Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this accessible name. Returns semantic_target_mismatch with a fresh snapshot when the check fails.
+ *               expected_snapshot_id:
+ *                 type: string
+ *                 format: uuid
+ *                 description: Require the latest snapshotId for a single click by ref. Verifies the current document and a unique live role and name. A same-document replacement can still look identical.
  *               expected_form_method:
  *                 type: string
  *                 enum: [none, get, post, dialog]
@@ -4333,7 +4346,7 @@ app.post('/tabs/:tabId/wait', async (req, res) => {
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       409:
- *         description: Click dispatch could not be confirmed. Inspect the current page or verify the result before deciding whether to click again.
+ *         description: A stale_snapshot means no input was sent. Take a fresh snapshot. For click_outcome_unknown, inspect the page or verify the result before deciding whether to click again.
  *         content:
  *           application/json:
  *             schema:
@@ -4346,7 +4359,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
   try {
     const { userId, ref, selector, coordinates, expected_role: expectedRoleInput, expected_accessible_name: expectedAccessibleNameInput } = req.body;
     const { expected_form_method: formMethod, expected_form_id: formId } = req.body;
-    const validationError = activationError(req.body) || clickFormError(req.body);
+    const validationError = activationError(req.body) || clickFormError(req.body) || clickSnapshotError(req.body);
     if (validationError) return res.status(400).json({ error: validationError });
     const expectedRole = typeof expectedRoleInput === 'string' && expectedRoleInput.trim()
       ? expectedRoleInput.trim().toLowerCase()
@@ -4370,8 +4383,11 @@ app.post('/tabs/:tabId/click', async (req, res) => {
     const selectorErr = selectorValidationError(selector);
     if (selectorErr) throw invalidSelectorError(selectorErr);
 
-    click = observeTabClick(session, tabState);
+    const checkSnapshot = clickSnapshotGuard(req.body.expected_snapshot_id, tabState, () =>
+      !session._closing && sessions.get(normalizeUserId(userId)) === session && findTab(session, tabId)?.tabState);
+    click = observeTabClick(session, tabState, checkSnapshot);
     const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
+      checkSnapshot?.();
       const clickStart = Date.now();
       const remainingBudget = () => Math.max(0, HANDLER_TIMEOUT_MS - 2000 - (Date.now() - clickStart));
       const onGoogleSerp = isGoogleSerp(tabState.page.url());
@@ -4413,10 +4429,10 @@ app.post('/tabs/:tabId/click', async (req, res) => {
         const clickedUrl = tabState.page.url();
         tabState.visitedUrls.add(clickedUrl);
         return { ok: true, ...click.details(), refsAvailable: false };
-      } else if (ref && (expectedRole || expectedAccessibleName !== undefined || formMethod !== undefined)) {
+      } else if (ref && (checkSnapshot || expectedRole || expectedAccessibleName !== undefined || formMethod !== undefined)) {
         const { target, mismatch } = await guardedClickTarget(tabState, ref, {
           role: expectedRole, accessibleName: expectedAccessibleName, formMethod, formId,
-        }, remainingBudget);
+        }, remainingBudget, checkSnapshot);
         if (mismatch) return mismatch;
         try {
           if (req.body.activation === 'keyboard') {
@@ -4499,6 +4515,7 @@ app.post('/tabs/:tabId/click', async (req, res) => {
     }
     res.json(result);
   } catch (err) {
+    if (!click?.started && err.code === 'stale_snapshot') return handleSnapshotError(err, req, res);
     if (err.code === 'keyboard_ineligible') return res.status(422).json({ error: err.message, code: err.code });
     log('error', 'click failed', { reqId: req.reqId, tabId, error: err.message });
     const failure = clickFailure(click, err);

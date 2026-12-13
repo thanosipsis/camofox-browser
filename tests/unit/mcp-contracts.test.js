@@ -102,7 +102,11 @@ describe('TOOL_DEFS', () => {
     expect(schema.properties.expected_accessible_name.type).toBe('string');
     expect(schema.properties.expected_form_method.enum).toEqual(['none', 'get', 'post', 'dialog']);
     expect(schema.properties.expected_form_id.type).toBe('string');
-    const guard = { ref: 'e2', expected_form_method: 'post', expected_form_id: 'report' };
+    expect(schema.properties.expected_snapshot_id).toMatchObject({ type: 'string', format: 'uuid' });
+    const guard = {
+      ref: 'e2', expected_form_method: 'post', expected_form_id: 'report',
+      expected_snapshot_id: '00000000-0000-4000-8000-000000000001',
+    };
     expect(buildRequest('camofox_click', { tabId: 't1', ...guard }, CTX).body).toEqual({ ...guard, userId: 'u1' });
   });
 

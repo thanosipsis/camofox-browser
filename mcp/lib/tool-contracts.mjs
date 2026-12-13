@@ -148,6 +148,10 @@ export const TOOL_DEFS = [
           type: 'string',
           description: 'Assert the resolved target has this accessible name before clicking',
         },
+        expected_snapshot_id: {
+          type: 'string', format: 'uuid',
+          description: 'Require the latest snapshotId for a single click by ref. Also checks the unique live role and name. A stale_snapshot means no input was sent. Take a fresh snapshot.',
+        },
         expected_form_method: {
           type: 'string', enum: ['none', 'get', 'post', 'dialog'],
           description: 'Single pointer click by native button ref only. Check for no native submission (none) or this effective method. Page handlers and later changes can still submit.',
