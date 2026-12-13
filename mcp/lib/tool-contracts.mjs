@@ -106,7 +106,7 @@ export const TOOL_DEFS = [
         snapshotId: { type: 'string', description: 'Version from the first page for offsets, or the baseline for changed mode.' },
         annotateScreenshot: {
           type: 'boolean',
-          description: 'Include screenshotAnnotations: per-ref bounding boxes aligned with the screenshot pixel space, for coordinate clicking (default false).',
+          description: 'Include screenshotAnnotations in main viewport CSS pixels for coordinate clicking (default false). Match boxes by refId. Hidden, unresolved or timed-out refs may be missing, so the count can be below refsCount.',
         },
       },
       required: ['tabId'],

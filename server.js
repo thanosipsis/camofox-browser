@@ -58,6 +58,7 @@ import { normalizedAccessibleName } from './lib/aria-annotate.js';
 import { getFrameRevision, isSameUniqueRef, refLocator } from './lib/ref-locator.js';
 import { actionablesForRefs } from './lib/actionables.js';
 import { inputsForRefs } from './lib/inputs.js';
+import { getRefAnnotations } from './lib/ref-annotations.js';
 import { captureAriaSnapshot, emptyAriaCapture } from './lib/aria-snapshot.js';
 import { selectOption } from './lib/select-option.js';
 import { typeIntoPage, TypeTimeoutError, typeValidationError } from './lib/type-interaction.js';
@@ -2646,41 +2647,6 @@ function refToLocator(page, ref, refs) {
   return refLocator(page, refs.get(ref));
 }
 
-/**
- * Resolve each ref to its bounding box on the page.
- * Returns an array of { refId, role, name, x, y, width, height } objects.
- * Skips refs whose elements are not currently visible.
- */
-async function getRefAnnotations(page, refs) {
-  const annotations = [];
-  if (!page || page.isClosed() || !refs || refs.size === 0) return annotations;
-
-  for (const [refId, info] of refs) {
-    try {
-      const locator = refToLocator(page, refId, refs);
-      if (!locator) continue;
-      // Explicit short timeout per ref: a bare boundingBox() inherits
-      // Playwright's 30s default, which across many refs could blow the
-      // request budget. Detached/invisible elements are skipped fast.
-      const box = await locator.boundingBox({ timeout: 1000 });
-      if (box && box.width > 0 && box.height > 0) {
-        annotations.push({
-          refId,
-          role: info.role,
-          name: info.name,
-          x: Math.round(box.x),
-          y: Math.round(box.y),
-          width: Math.round(box.width),
-          height: Math.round(box.height),
-        });
-      }
-    } catch {
-      // Element may have disappeared — skip silently
-    }
-  }
-  return annotations;
-}
-
 async function refreshTabRefs(tabState, options = {}) {
   const { reason = 'refresh', timeoutMs = null, settleMs = 100 } = options;
   let timer;
@@ -3748,7 +3714,7 @@ async function getSnapshotView(tabState, options) {
   return { view, offset: 0 };
 }
 
-async function snapshotResponse(tabState, options, query) {
+async function snapshotResponse(tabState, options, query, annotationDeadline) {
   const { view, offset } = await getSnapshotView(tabState, options);
   const response = snapshotViewResponse(view, offset, options.snapshotId);
   const { page } = tabState;
@@ -3757,7 +3723,9 @@ async function snapshotResponse(tabState, options, query) {
     response.screenshot = { data: pngBuffer.toString('base64'), mimeType: 'image/png' };
   }
   if (!options.legacy && query.annotateScreenshot === 'true') {
-    response.screenshotAnnotations = await getRefAnnotations(page, view.refs);
+    response.screenshotAnnotations = await getRefAnnotations(page, view.refs, {
+      revision: view.revision, deadline: annotationDeadline, signal: requestSignal(),
+    });
   }
   if (view.id && (page.isClosed() || tabState.page !== view.page || getPageRevision(page) !== view.revision ||
     page.url() !== view.url || tabState.refs !== view.refs)) throw staleSnapshot();
@@ -3834,7 +3802,7 @@ function handleSnapshotError(err, req, res) {
  *           enum: ['true', 'false']
  *       - name: annotateScreenshot
  *         in: query
- *         description: When 'true', include screenshotAnnotations — per-ref bounding boxes ({ refId, role, name, x, y, width, height }) for visible elements, aligned with the screenshot pixel space.
+ *         description: When 'true', include screenshotAnnotations in ref order with { refId, role, name, x, y, width, height } in main viewport CSS pixels. Hidden or unresolved refs and lookups beyond the request budget are omitted. Match by refId, since there may be fewer boxes than refsCount.
  *         schema:
  *           type: string
  *           enum: ['true', 'false']
@@ -3906,7 +3874,10 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
 
     let { tabState } = found;
     tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
+    const timeoutMs = requestTimeoutMs();
     const result = await withUserLimit(userId, () => withTabLock(tabId, async () => {
+      // Include capture and screenshot time, leaving room to return the response.
+      const annotationDeadline = performance.now() + timeoutMs - Math.min(500, timeoutMs / 10);
       if (options.offset === 0 && !options.snapshotId && proxyPool?.canRotateSessions && isGoogleSearchUrl(tabState.lastRequestedUrl || '')) {
         const blocked = await isGoogleSearchBlocked(tabState.page);
         const unavailable = !blocked && await isGoogleUnavailable(tabState.page);
@@ -3916,8 +3887,8 @@ app.get('/tabs/:tabId/snapshot', async (req, res) => {
         }
       }
 
-      return snapshotResponse(tabState, options, req.query);
-    }, requestTimeoutMs()));
+      return snapshotResponse(tabState, options, req.query, annotationDeadline);
+    }, timeoutMs));
 
     if (options.offset === 0) {
       pluginEvents.emit('tab:snapshot', { userId, tabId, snapshot: result.snapshot });
