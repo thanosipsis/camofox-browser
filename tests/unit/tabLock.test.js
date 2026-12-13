@@ -1,4 +1,6 @@
 import { jest } from '@jest/globals';
+import { browserErrorCode, browserErrorRecovery, browserErrorStatus, isTabLockQueueTimeout } from '../../lib/browser-errors.js';
+import { createUserConcurrency } from '../../lib/user-concurrency.js';
 import { TabLock } from '../../lib/tab-lock.js';
 
 describe('tab operation admission', () => {
@@ -39,7 +41,7 @@ describe('tab operation admission', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  test('a busy event loop cannot admit an expired waiter before its timer runs', async () => {
+  test('a late handoff skips the expired waiter without destroying the tab under a live request', async () => {
     const onQueueTimeout = jest.fn();
     const lock = new TabLock({ queueTimeoutMs: 100, onQueueTimeout });
     // A timer registered first can release the slot in a microtask before the
@@ -47,12 +49,40 @@ describe('tab operation admission', () => {
     const busy = new Promise(resolve => setTimeout(resolve, 100));
     const first = lock.run(() => busy, 200);
     const click = jest.fn();
-    const expired = lock.run(click, 200).catch(err => err.message);
-    await jest.advanceTimersByTimeAsync(100);
-    await first;
+    const schedule = createUserConcurrency({ limit: 2 });
+    const expired = schedule('user', () => lock.run(click, 200)).catch(err => err);
+    await jest.advanceTimersByTimeAsync(50);
+    const order = [];
+    const next = lock.run(() => order.push('press'), 200);
+    const last = lock.run(() => order.push('scroll'), 200);
+    await jest.advanceTimersByTimeAsync(50);
+    await Promise.all([first, next, last]);
     expect(click).not.toHaveBeenCalled();
-    await expect(expired).resolves.toBe('Tab lock queue timeout');
+    expect(order).toEqual(['press', 'scroll']);
+    const error = await expired;
+    expect(isTabLockQueueTimeout(error)).toBe(false);
+    expect(browserErrorStatus(error)).toBe(503);
+    expect(browserErrorCode(error)).toBe('concurrency_timeout');
+    expect(browserErrorRecovery(error)).toBe('retry');
     expect(onQueueTimeout).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test('expiry while the owner is still busy retains the destructive queue-timeout path', async () => {
+    const lock = new TabLock({ queueTimeoutMs: 100 });
+    const busy = Promise.withResolvers();
+    const first = lock.run(() => busy.promise, 200);
+    const click = jest.fn();
+    const expired = lock.run(click, 200).catch(err => err);
+    await jest.advanceTimersByTimeAsync(50);
+    const next = lock.run(click, 200).catch(err => err.message);
+    await jest.advanceTimersByTimeAsync(50);
+    expect(isTabLockQueueTimeout(await expired)).toBe(true);
+    lock.drain();
+    busy.resolve();
+    await first;
+    await expect(next).resolves.toBe('Tab destroyed');
+    expect(click).not.toHaveBeenCalled();
     expect(jest.getTimerCount()).toBe(0);
   });
 

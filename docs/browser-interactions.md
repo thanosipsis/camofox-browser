@@ -37,7 +37,7 @@ Structured previews and row queries omit tables with detected sensitive controls
 
 ## Dispatch once and verify
 
-The server drops actions still waiting for a user slot or tab lock when it detects an HTTP disconnect. A navigation also checks its deadline and tab identity before starting. Once an action starts, it may finish after the connection closes. Verify the outcome before deciding what to do next.
+The server drops actions still waiting for a user slot or tab lock when it detects an HTTP disconnect. A navigation also checks its deadline and tab identity before starting. If the previous action releases the tab at the queue deadline, the expired request returns HTTP 503 with `concurrency_timeout` and sends no input. Later requests can still use the tab. Once an action starts, it may finish after the connection closes. Verify the outcome before deciding what to do next.
 
 Use an observed ref with `expected_role` and `expected_accessible_name` for guarded clicks. A semantic mismatch means no click occurred. Inspect the returned snapshot. A unique popup can add `activeTabId` and `activeTabUrl`. Validate that URL independently before switching tabs. Confirm the intended effect after any action. Never replay a click or typing operation automatically on an unknown outcome, a timeout or a transport failure. Check `retryable`, `observationIncomplete`, `tabKept` and the current page first. Keyboard typing accepts 0–1000 ms of delay per character within a maximum nominal 10-second input budget.
 
