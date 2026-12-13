@@ -4518,7 +4518,11 @@ app.post('/tabs/:tabId/click', async (req, res) => {
       const newUrl = tabState.page.url();
       tabState.visitedUrls.add(newUrl);
       return { ok: true, ...click.details(), refsAvailable: tabState.refs.size > 0 };
-    }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, tabId, 'operation_timeout', userId)));
+    }, HANDLER_TIMEOUT_MS, () => {
+      // A pending target check can finish while download and page cleanup await.
+      if (!click.started) click.finish();
+      return destroyTimedOutTab(session, tabId, 'operation_timeout', userId);
+    }));
     
     if (result.ok) {
       log('info', 'clicked', { reqId: req.reqId, tabId, url: result.url });
@@ -8135,9 +8139,10 @@ app.post('/act', async (req, res) => {
         default:
           throw new Error(`Unsupported action kind: ${kind}`);
       }
-    }, HANDLER_TIMEOUT_MS, kind === 'click'
-      ? () => destroyTimedOutTab(session, targetId, 'operation_timeout', userId)
-      : undefined);
+    }, HANDLER_TIMEOUT_MS, kind === 'click' ? () => {
+      if (!click?.started) click?.finish();
+      return destroyTimedOutTab(session, targetId, 'operation_timeout', userId);
+    } : undefined);
     
     res.json(result);
   } catch (err) {
