@@ -12,6 +12,7 @@ A default snapshot still returns the accessibility tree. MCP now requests text b
 | `scopeRef=e3` | Inspect one subtree using a ref from the preceding capture. |
 | `maxChars=4000` | Page through contiguous text. Accepted range is 1–80000. |
 | `offset=4000&snapshotId=…` | Use the prior response's nextOffset and snapshotId together to continue the frozen text. |
+| `mode=changed` without a cursor | Get fresh full text and refs without collecting form or table metadata. Use the returned `snapshotId` for pagination. |
 | `mode=changed&snapshotId=…` | Compare with the last capture. Check snapshotKind for full, delta or unchanged. |
 
 Repeated buttons and links can be hard to tell apart. In compact mode, the server keeps short, differing text immediately before repeated controls in the same collection. Nearby text is a clue only. A guarded click still refuses ambiguous targets. Use a full snapshot when a description is long or separated from the control.

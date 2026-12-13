@@ -1,6 +1,6 @@
 # Replay a read-only target plan
 
-Use `resolveTargetPlan` to look up several exact accessible names and roles in one fresh CamoFox snapshot. Keep the plan to replay later on a fresh observation of the same origin. The result carries the new `snapshotId` and matched role/name descriptors. Each name was supplied in the plan. The function returns no element refs, field values, or snapshot text.
+Use `resolveTargetPlan` to look up several exact accessible names and roles in one fresh CamoFox snapshot. Keep the plan to replay later on a fresh observation of the same origin. The result carries the new `snapshotId` and matched role/name descriptors. Each name was supplied in the plan. The helper requests `mode=changed` without a baseline to read the complete text and refs while skipping form and table inspection. Use a default snapshot if you also need form ownership or table IDs. The function returns no element refs, field values, or snapshot text.
 
 ```js
 import { resolveTargetPlan } from './read-only-target-plan.mjs';

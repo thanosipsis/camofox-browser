@@ -88,7 +88,8 @@ export async function resolveTargetPlan({ request, userId, tabId, origin, target
     if (result?.ok !== true || result.ready !== true) throw new Error('Targeted wait did not succeed');
   }
 
-  const params = new URLSearchParams({ userId, mode: 'full', maxChars: MAX_SNAPSHOT_CHARS });
+  // Without a baseline, changed returns full text and skips unused DOM structure.
+  const params = new URLSearchParams({ userId, mode: 'changed', maxChars: MAX_SNAPSHOT_CHARS });
   const snapshot = await request({ method: 'GET', path: `${tabPath}/snapshot?${params}` });
   if (webOrigin(snapshot?.url) !== origin) throw new Error('Snapshot origin does not match the plan');
   if (snapshot.captureStatus !== 'available' || snapshot.snapshotKind !== 'full' ||

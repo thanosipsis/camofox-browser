@@ -26,7 +26,7 @@ test('resolves a batch and replays it against a fresh snapshot with reassigned r
   const result = await resolveTargetPlan({ ...plan, request });
   expect(result).toEqual({ snapshotId: ID, targets: TARGETS });
   expect(request.mock.calls).toEqual([[{
-    method: 'GET', path: '/tabs/t1/snapshot?userId=u1&mode=full&maxChars=32000',
+    method: 'GET', path: '/tabs/t1/snapshot?userId=u1&mode=changed&maxChars=32000',
   }]]);
 
   await expect(resolveTargetPlan({ ...plan, request, targets: result.targets }))
