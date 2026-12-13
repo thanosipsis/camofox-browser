@@ -53,7 +53,7 @@ Pointer clicks are the default. Operators can enable experimental keyboard activ
 
 ## Resource and privacy limits
 
-Snapshot, actionable control and table row reads share the per-user limit. When several reads are waiting on the same tab lock, an independent read on another tab can use available capacity. The total request bound and queue deadlines stay the same. Wait for each action to finish before sending a dependent action.
+Snapshot, actionable control and table row reads share the per-user limit. When several reads are waiting on the same tab lock, a new read on an idle tab can use available capacity. This optimization is disabled when the proxy can rotate sessions. The total request bound and queue deadlines stay the same. Wait for each action to finish before sending a dependent action.
 
 Tab creation can return HTTP 429 under capacity pressure. Close unused tabs before retrying. Inline download listings share a 20 MiB raw-byte budget. Retrieve omitted data from downloadUrl before closing the tab. Browser download capture is bounded at 50 MiB per file.
 

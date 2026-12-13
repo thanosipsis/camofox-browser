@@ -721,6 +721,10 @@ function withUserLimit(userId, operation) {
 // Capture the exact lock used for admission. A replacement tab with the
 // same ID must never inherit a queued read from a drained lock.
 function withTabRead(userId, tabId, operation, timeoutMs, onTimeout) {
+  // A snapshot can replace the whole user context when sessions rotate.
+  if (proxyPool?.canRotateSessions) {
+    return withUserLimit(userId, () => withTabLock(tabId, operation, timeoutMs, onTimeout));
+  }
   const lock = getTabLock(tabId);
   return scheduleUserOperation(userId, () => lock.run(operation, timeoutMs, onTimeout, requestSignal()), lock);
 }
