@@ -71,3 +71,38 @@ describe('Clicking element refs', () => {
     }
   });
 });
+
+test('another observer cannot reuse a bound click on a different document with the same button', async () => {
+  const { serverUrl, testSiteUrl } = getSharedEnv();
+  const client = createClient(serverUrl);
+  try {
+    const { tabId } = await client.createTab(testSiteUrl + '/pageA');
+    const observe = async () => {
+      await client.evaluate(tabId, `document.body.innerHTML =
+        '<button type="button" onclick="document.body.dataset.hits++">Open</button>';
+        document.body.dataset.hits = '0'`);
+      return client.getSnapshot(tabId);
+    };
+    const first = await observe();
+    await client.navigate(tabId, testSiteUrl + '/pageB');
+    const latest = await observe();
+    expect(first.snapshotId).not.toEqual(latest.snapshotId);
+    expect(first.snapshot).toEqual(latest.snapshot);
+    const click = id => client.click(tabId, {
+      ref: 'e1', expected_role: 'button', expected_accessible_name: 'Open', expected_snapshot_id: id,
+    });
+    await expect(click(first.snapshotId)).rejects.toMatchObject({
+      status: 409, data: { code: 'stale_snapshot' },
+    });
+    const hits = async () => (await client.evaluate(tabId, 'document.body.dataset.hits')).result;
+    expect(await hits()).toBe('0');
+    await expect(click(latest.snapshotId)).resolves.toMatchObject({ ok: true });
+    expect(await hits()).toBe('1');
+    await expect(click(latest.snapshotId)).rejects.toMatchObject({
+      status: 409, data: { code: 'stale_snapshot' },
+    });
+    expect(await hits()).toBe('1');
+  } finally {
+    await client.cleanup();
+  }
+});
