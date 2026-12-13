@@ -729,7 +729,7 @@ Browser Instance (Camoufox)
 
 Sessions auto-expire after 30 minutes of inactivity. The browser itself shuts down after 5 minutes with no active sessions, and relaunches on the next request.
 
-When a session's tab limit is reached, the oldest/least-used tab is automatically recycled instead of returning an error -- so long-running agent sessions don't hit dead ends.
+At capacity, opening a tab can recycle one idle tab from the same session key. The least-used eligible tab goes first. Active requests and pending downloads keep their tabs. If every candidate is busy or closing one tab would still leave the session or server full, the open returns HTTP 429. Close an unused tab or wait for active work to finish before retrying.
 
 ## Security Model
 
