@@ -1037,6 +1037,15 @@
               "maximum": 200
             },
             "description": "Maximum number of actionable candidates to return (default 100)."
+          },
+          {
+            "name": "includeInputs",
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": true
+            },
+            "description": "Set false to skip editable field lookups and return an empty inputs array."
           }
         ],
         "responses": {

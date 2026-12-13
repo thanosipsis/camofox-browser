@@ -83,7 +83,7 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_snapshot',
     description:
-      'Get accessibility snapshot of a Camoufox page with element refs (e1, e2, etc.) for interaction, plus a visual screenshot. ' +
+      'Get accessibility snapshot of a Camoufox page with element refs (e1, e2, etc.) for interaction. Request a screenshot only when visual context is needed. ' +
       'Large pages are truncated with pagination links preserved at the bottom. ' +
       'If the response includes hasMore=true and nextOffset, call again with that offset to see more content.',
     inputSchema: {
@@ -94,6 +94,7 @@ export const TOOL_DEFS = [
           type: 'number',
           description: 'Character offset for paginated snapshots. Use nextOffset from a previous truncated response.',
         },
+        includeScreenshot: { type: 'boolean', description: 'Include a PNG screenshot (default false). Annotations also request the image.' },
         annotateScreenshot: {
           type: 'boolean',
           description: 'Include screenshotAnnotations: per-ref bounding boxes aligned with the screenshot pixel space, for coordinate clicking (default false).',
@@ -285,6 +286,7 @@ export const TOOL_DEFS = [
       type: 'object',
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
+        includeInputs: { type: 'boolean', description: 'Resolve editable field metadata (default true). Set false for link and button discovery only.' },
         limit: { type: 'number', description: 'Maximum clickable candidates to return (default 100, up to 200)' },
       },
       required: ['tabId'],
@@ -591,7 +593,10 @@ export function buildRequest(name, args, ctx) {
         body: { url: args.url, userId, sessionKey },
       };
     case 'camofox_snapshot': {
-      const params = new URLSearchParams({ userId, includeScreenshot: 'true' });
+      const params = new URLSearchParams({ userId });
+      if ([args.includeScreenshot, args.annotateScreenshot].some(value => value === true || value === 'true')) {
+        params.set('includeScreenshot', 'true');
+      }
       if (args.offset != null && args.offset !== '') params.set('offset', String(args.offset));
       if (args.annotateScreenshot === true || args.annotateScreenshot === 'true') params.set('annotateScreenshot', 'true');
       return {
@@ -683,6 +688,7 @@ export function buildRequest(name, args, ctx) {
       };
     case 'camofox_actionables': {
       const params = new URLSearchParams({ userId });
+      if (args.includeInputs === false || args.includeInputs === 'false') params.set('includeInputs', 'false');
       if (args.limit != null && args.limit !== '') params.set('limit', String(args.limit));
       return {
         method: 'GET',

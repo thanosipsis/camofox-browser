@@ -177,7 +177,7 @@ You should see 12 tools: `camofox_create_tab`, `camofox_snapshot`, `camofox_clic
 | Tool | Purpose |
 |------|---------|
 | `camofox_create_tab` | Open a URL → returns `tabId` |
-| `camofox_snapshot` | Accessibility snapshot + element refs (`e1`, `e2`, ...) + screenshot |
+| `camofox_snapshot` | Accessibility snapshot with element refs. Set `includeScreenshot: true` for a PNG. Annotations request the image too. |
 | `camofox_navigate` | Go to a URL **or** use a search macro (`@google_search`, `@reddit_search`, ...) |
 | `camofox_click` | Click by element ref (`e1`) or CSS selector |
 | `camofox_type` | Type text into a ref/selector, optional `pressEnter` |

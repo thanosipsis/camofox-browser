@@ -4288,6 +4288,12 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
  *           minimum: 1
  *           maximum: 200
  *         description: Maximum number of actionable candidates to return (default 100).
+ *       - name: includeInputs
+ *         in: query
+ *         schema:
+ *           type: boolean
+ *           default: true
+ *         description: Set false to skip editable field lookups and return an empty inputs array.
  *     responses:
  *       200:
  *         description: Actionable candidates and text inputs.
@@ -4327,7 +4333,7 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
       return {
         url: page.url(),
         actionables: await actionablesForRefs(page, refs, limit, deadline),
-        inputs: await inputsForRefs(page, refs, deadline),
+        inputs: req.query.includeInputs === 'false' ? [] : await inputsForRefs(page, refs, deadline),
       };
     }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
     res.json(result);
