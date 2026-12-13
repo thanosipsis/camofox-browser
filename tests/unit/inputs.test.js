@@ -163,3 +163,19 @@ test('checks the native form owner for external and reassigned controls without 
   expect(inputs.map(({ form }) => form)).toMatchObject([account, account, { present: false }]);
   expect(JSON.stringify(inputs)).not.toMatch(/do not relay|private memo|123456/);
 });
+
+test.each([
+  ['cc-number', true],
+  ['section-a billing CC-EXP-MONTH', true],
+  ['cc-csc', true],
+  ['transaction-amount', true],
+  ['other-cc-number', false],
+  ['transaction-amount-extra', false],
+])('payment signal respects autocomplete token boundaries for %s', async (autocomplete, payment) => {
+  const { page } = inputPage(`
+    <form>
+      <input id="query"><input name="entry" autocomplete="${autocomplete}">
+    </form>`, { 'textbox:Query': ['query'] });
+  const [input] = await inputsForRefs(page, new Map([['e1', field('Query')]]), Infinity);
+  expect(input.form.sensitiveSignals.payment).toBe(payment);
+});
