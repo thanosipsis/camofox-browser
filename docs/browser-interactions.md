@@ -21,6 +21,10 @@ Offsets and totalChars count UTF-16 code units. Use the exact nextOffset returne
 
 Only the latest view is retained per tab. A stale cursor returns HTTP 409. Start a fresh snapshot and discard the previous cursor and refs. Older offset-only clients retain default full pagination. A new screenshot shows the live page even on a text continuation. Check `captureStatus` to distinguish unavailable data from an empty page. A projection retains the full interaction ref table. Compact, scoped and change views omit structure. On actionables, set `includeInputs=false` if only controls are needed. If you request input details, the browser inspects small groups of exact matches. Sensitivity hints follow the native form owner, including controls outside the form. Absence of a hint does not establish that a field is safe to fill. The [read-only target plan](../examples/read-only-target-plan.md) resolves several exact targets in one observation.
 
+Playwright can wrap a YAML key such as `'button "Open: Draft" [e1]'` in single quotes. A literal apostrophe inside that key appears twice. Read refs inside the key and use the decoded name for click preconditions. For a compact view, the first 1,024 characters of an alert dialog can include complete message rows. A long warning can fall outside that limit. Read a fresh full view before any consequential action.
+
+Screenshot annotations are best effort. Match boxes by `refId`, since unavailable elements and lookups that exceed the remaining time can leave gaps. Coordinates are in CSS pixels relative to the main viewport. A screenshot and its annotations are separate observations of a live page. Recheck any target that moves or becomes ambiguous.
+
 ## Dispatch once and verify
 
 The server drops actions still waiting for a user slot or tab lock when it detects an HTTP disconnect. A navigation also checks its deadline and tab identity before starting. Once an action starts, it may finish after the connection closes. Verify the outcome before deciding what to do next.

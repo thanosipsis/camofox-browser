@@ -832,7 +832,7 @@
             }
           },
           "410": {
-            "description": "The tab was destroyed while the navigation was queued.",
+            "description": "The tab was removed or session teardown began before navigation could start.",
             "content": {
               "application/json": {
                 "schema": {
@@ -937,7 +937,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "description": "Required with offset for non-default views. On the first page of changed mode, use this as the baseline."
+            "description": "Required with offset for non-default views. Continuations with snapshotId omit structure. On the first page of changed mode, use this as the baseline."
           },
           {
             "name": "includeScreenshot",
@@ -953,7 +953,7 @@
           {
             "name": "annotateScreenshot",
             "in": "query",
-            "description": "When 'true', include screenshotAnnotations — per-ref bounding boxes ({ refId, role, name, x, y, width, height }) for visible elements, aligned with the screenshot pixel space.",
+            "description": "When 'true', include screenshotAnnotations in ref order with { refId, role, name, x, y, width, height } in main viewport CSS pixels. Hidden or unresolved refs and lookups beyond the request budget are omitted. Match by refId, since there may be fewer boxes than refsCount.",
             "schema": {
               "type": "string",
               "enum": [
@@ -999,7 +999,7 @@
                     },
                     "structure": {
                       "type": "object",
-                      "description": "Optional bounded read-only DOM summary of forms and tables. The snapshot field remains unchanged."
+                      "description": "Optional bounded read-only summary of forms and tables. Keep it from the first page. Continuations with snapshotId omit it."
                     },
                     "refsCount": {
                       "type": "integer"
@@ -4271,7 +4271,7 @@
               "type": "string",
               "format": "uuid"
             },
-            "description": "Required with offset for non-default views. On the first page of changed mode, use this as the baseline."
+            "description": "Required with offset for non-default views. Continuations with snapshotId omit structure. On the first page of changed mode, use this as the baseline."
           },
           {
             "name": "includeScreenshot",
