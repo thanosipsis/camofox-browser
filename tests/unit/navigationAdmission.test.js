@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+import { requestSignal, runWithRequestSignal } from '../../lib/request-signal.js';
 import { jest } from '@jest/globals';
 import { withTimeout } from '../../lib/inflight.js';
 import { createNavigationGuard } from '../../lib/navigation-admission.js';
@@ -13,7 +15,7 @@ describe('queued navigation', () => {
     const busy = Promise.withResolvers();
     const first = lock.run(() => busy.promise, 300);
     const tabState = {};
-    const check = createNavigationGuard({ response: {}, timeoutMs: 100, tabState, currentTab: () => tabState });
+    const check = createNavigationGuard({ timeoutMs: 100, tabState, currentTab: () => tabState });
     const goto = jest.fn();
     const queued = lock.run(() => {
       check();
@@ -38,7 +40,7 @@ describe('queued navigation', () => {
     let registered = tabState;
     const recoverPage = jest.fn();
     const queued = schedule('user', () => {
-      const check = createNavigationGuard({ response: {}, timeoutMs: 100, tabState, currentTab: () => registered });
+      const check = createNavigationGuard({ timeoutMs: 100, tabState, currentTab: () => registered });
       check();
       return recoverPage();
     });
@@ -49,13 +51,15 @@ describe('queued navigation', () => {
     expect(recoverPage).not.toHaveBeenCalled();
   });
 
-  test.each(['destroyed', 'writableEnded'])('checks the response again after setup (%s)', field => {
-    const response = {};
+  test('checks for a disconnected client again after setup', () => {
+    const response = new EventEmitter();
     const tabState = { page: { isClosed: () => true } };
-    const check = createNavigationGuard({ response, timeoutMs: 100, tabState, currentTab: () => tabState });
+    const check = runWithRequestSignal(response, () => createNavigationGuard({
+      signal: requestSignal(), timeoutMs: 100, tabState, currentTab: () => tabState,
+    }));
     // A registered tab is still eligible for ordinary dead-page recovery.
     expect(check).not.toThrow();
-    response[field] = true;
-    expect(check).toThrow('Navigation request closed');
+    response.emit('close');
+    expect(check).toThrow('Request closed');
   });
 });

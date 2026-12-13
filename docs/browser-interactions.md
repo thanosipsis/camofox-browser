@@ -22,6 +22,8 @@ Only the latest view is retained per tab. A stale cursor returns HTTP 409. Start
 
 ## Dispatch once and verify
 
+The server drops actions still waiting for a user slot or tab lock when it detects an HTTP disconnect. A navigation also checks its deadline and tab identity before starting. Once an action starts, it may finish after the connection closes. Verify the outcome before deciding what to do next.
+
 Use an observed ref with `expected_role` and `expected_accessible_name` for guarded clicks. A semantic mismatch means no click occurred. Inspect the returned snapshot. A unique popup can add `activeTabId` and `activeTabUrl`. Validate that URL independently before switching tabs. Confirm the intended effect after any action. Never replay a click or typing operation automatically on an unknown outcome, a timeout or a transport failure. Check `retryable`, `observationIncomplete`, `tabKept` and the current page first. Keyboard typing accepts 0–1000 ms of delay per character within a maximum nominal 10-second input budget.
 
 For a single pointer click by ref, add `expected_form_method` to check a native button or button-like input. Use `"none"` for a plain button or an unowned submit control. Use `"get"`, `"post"` or `"dialog"` for an owned submit or image control. The check uses the live form owner, including an external `form` association, and the control's `formmethod` override. Add `expected_form_id` to detect a switch between forms with the same method when the owner has a unique ID. For example, send `{"userId":"demo","ref":"e3","expected_form_method":"post","expected_form_id":"report"}` to `/tabs/:id/click`.

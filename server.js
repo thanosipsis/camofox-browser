@@ -50,6 +50,7 @@ import {
 import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { cancelInflight, cancelSessionCreations, coalesceInflight, withTimeout } from './lib/inflight.js';
+import { requestClosed, requestSignal, runWithRequestSignal } from './lib/request-signal.js';
 import { createNavigationGuard } from './lib/navigation-admission.js';
 import { TabLock } from './lib/tab-lock.js';
 import { createUserConcurrency } from './lib/user-concurrency.js';
@@ -180,7 +181,7 @@ app.use((req, res, next) => {
     return origEnd(...args);
   };
 
-  next();
+  return runWithRequestSignal(res, next);
 });
 
 // --- Horizontal scaling (Fly.io multi-machine) ---
@@ -643,7 +644,7 @@ function getTabLock(tabId) {
 }
 
 function withTabLock(tabId, operation, timeoutMs = HANDLER_TIMEOUT_MS, onTimeout) {
-  return getTabLock(tabId).run(operation, timeoutMs, onTimeout);
+  return getTabLock(tabId).run(operation, timeoutMs, onTimeout, requestSignal());
 }
 
 function requestTimeoutMs(baseMs = HANDLER_TIMEOUT_MS) {
@@ -721,7 +722,7 @@ async function withUserLimit(userId, operation) {
     } finally {
       healthState.activeOps--;
     }
-  });
+  }, requestSignal());
 }
 
 async function safePageClose(page) {
@@ -1662,6 +1663,7 @@ function isProxyError(err) {
 }
 
 function handleRouteError(err, req, res, extraFields = {}) {
+  if (err === requestClosed) return;
   const failureType = classifyError(err);
   const action = actionFromReq(req);
   failuresTotal.labels(failureType, action).inc();
@@ -3322,7 +3324,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
 
     const result = await withUserLimit(userId, () => withTimeout((async () => {
       const checkAdmission = createNavigationGuard({
-        response: res,
+        signal: requestSignal(),
         timeoutMs: navigationRequestTimeoutMs(),
         tabState: found.tabState,
         currentTab: () => sessions.get(normalizeUserId(userId))?.tabGroups.get(found.listItemId)?.get(tabId),
@@ -3681,7 +3683,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
     pluginEvents.emit('tab:navigated', { userId: req.body.userId, tabId, url: result.url, prevUrl: null });
     res.json(result);
   } catch (err) {
-    if (err.code === 'request_closed') return;
+    if (err === requestClosed) return;
     log('error', 'navigate failed', { reqId: req.reqId, tabId, error: err.message });
     const is400 = err.message && (err.message.startsWith('Blocked URL scheme') || err.message === 'url or macro required');
     if (is400) {
