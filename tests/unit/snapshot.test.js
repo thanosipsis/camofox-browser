@@ -13,6 +13,42 @@ describe('windowSnapshot', () => {
     expect(result.nextOffset).toBeFalsy();
   });
 
+  test.each([1, 2, 3, 4])('cap %i returns whole code points and advances UTF-16 offsets', (cap) => {
+    const yaml = 'A🦊🛶X🧱';
+    let text = '';
+    let offset = 0;
+    do {
+      const window = windowSnapshot(yaml, offset, cap);
+      expect(window.text.isWellFormed()).toBe(true);
+      expect([...window.text].length).toBeLessThanOrEqual(cap);
+      expect(window.text.length).toBeGreaterThan(0);
+      expect(window.totalChars).toBe(yaml.length);
+      text += window.text;
+      offset = window.nextOffset;
+      if (offset !== null) expect(offset).toBe(text.length);
+    } while (offset !== null);
+    expect(text).toBe(yaml);
+  });
+
+  test('an explicit offset inside a surrogate pair backs up to its start', () => {
+    expect(windowSnapshot('A🦊B', 2, 2)).toMatchObject({ offset: 1, text: '🦊', nextOffset: 3 });
+  });
+
+  test('legacy windows keep whole code points at both cuts and include the tail once', () => {
+    const head = 'X'.repeat(CONTENT_BUDGET - 1);
+    const middle = '🦊' + 'Y'.repeat(1000);
+    const tail = '🛶' + 'Z'.repeat(SNAPSHOT_TAIL_CHARS - 1);
+    const yaml = head + middle + tail;
+    const first = windowSnapshot(yaml);
+    expect(first.nextOffset).toBe(head.length);
+    expect(first.text.isWellFormed()).toBe(true);
+    expect(first.text.endsWith(tail)).toBe(true);
+    expect(first.text).toContain(`offset=${first.nextOffset}`);
+    expect(windowSnapshot(yaml, first.nextOffset)).toMatchObject({
+      text: middle + tail, hasMore: false, nextOffset: null,
+    });
+  });
+
   test('empty input returns empty', () => {
     expect(windowSnapshot(null).text).toBe('');
     expect(windowSnapshot('').text).toBe('');
