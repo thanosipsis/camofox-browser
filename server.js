@@ -6334,6 +6334,25 @@ app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
  *         required: true
  *         schema:
  *           type: string
+ *       - name: includeData
+ *         in: query
+ *         schema:
+ *           type: boolean
+ *           default: false
+ *         description: Include image data URLs when the image fits the per-image byte cap.
+ *       - name: maxBytes
+ *         in: query
+ *         schema:
+ *           type: number
+ *           default: 20971520
+ *         description: Positive per-image byte cap. Fetch reads stop when decoded response bytes exceed the cap.
+ *       - name: limit
+ *         in: query
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           default: 8
+ *         description: Maximum number of distinct image sources to return, capped at 20.
  *     responses:
  *       200:
  *         description: Images extracted.
@@ -6342,6 +6361,8 @@ app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
  *             schema:
  *               type: object
  *               properties:
+ *                 tabId:
+ *                   type: string
  *                 images:
  *                   type: array
  *                   items:
@@ -6355,6 +6376,18 @@ app.get('/tabs/:tabId/downloads/:downloadId/content', async (req, res) => {
  *                         type: integer
  *                       height:
  *                         type: integer
+ *                       mimeType:
+ *                         type: string
+ *                       bytes:
+ *                         type: integer
+ *                         description: Decoded size of an inlined fetch or estimated size of a data URL. Omitted for oversized fetched images because the read stops early.
+ *                       dataUrl:
+ *                         type: string
+ *                       dataSkipped:
+ *                         type: string
+ *                         enum: [max_bytes_exceeded]
+ *                       fetchError:
+ *                         type: string
  *       404:
  *         description: Tab not found.
  *         content:

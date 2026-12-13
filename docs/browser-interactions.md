@@ -55,6 +55,8 @@ Pointer clicks are the default. Operators can enable experimental keyboard activ
 
 Snapshot, actionable control and table row reads share the per-user limit. When several reads are waiting on the same tab lock, a new read on an idle tab can use available capacity. This optimization is disabled when the proxy can rotate sessions. The total request bound and queue deadlines stay the same. Wait for each action to finish before sending a dependent action.
 
+For GET `/tabs/:tabId/images` or `camofox_images`, `includeData=true` applies `maxBytes` to each image separately (default 20 MiB). For fetched images, the reader requests cancellation when a decoded chunk puts the response over the cap. The image retains its source and metadata with `dataSkipped: "max_bytes_exceeded"`. It omits `dataUrl` and `bytes` because the final size is unknown. Browser buffering can exceed the cap. Existing `data:` sources still appear in `src` and use an estimated byte count.
+
 Tab creation can return HTTP 429 under capacity pressure. Close unused tabs before retrying. Inline download listings share a 20 MiB raw-byte budget. Retrieve omitted data from downloadUrl before closing the tab. Browser download capture is bounded at 50 MiB per file.
 
 Use request IDs, route templates, status and duration to troubleshoot. Diagnostic identifiers rotate when the server restarts. Traces can include page data and screenshots. Request them only when needed. Archive retention runs at startup and every five minutes. Treat raw accessibility text, URLs, downloads, screenshots and traces as sensitive even though structured form fields omit populated values and selection state.

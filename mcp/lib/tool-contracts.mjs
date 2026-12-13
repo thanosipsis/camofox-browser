@@ -562,7 +562,7 @@ export const TOOL_DEFS = [
         tabId: { type: 'string', description: 'Tab identifier' },
         limit: { type: 'number', description: 'Maximum images to return (default 8, max 20)' },
         includeData: { type: 'boolean', description: 'Inline base64 image bytes (default false)' },
-        maxBytes: { type: 'number', description: 'Per-image byte cap when includeData is true' },
+        maxBytes: { type: 'number', description: 'Per-image byte cap when includeData is true (default 20 MiB). Oversized fetches report dataSkipped and omit bytes and dataUrl.' },
       },
       required: ['tabId'],
     },
