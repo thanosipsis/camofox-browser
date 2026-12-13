@@ -50,6 +50,7 @@ import {
 import { actionFromReq, classifyError } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { cancelInflight, cancelSessionCreations, coalesceInflight, withTimeout } from './lib/inflight.js';
+import { createNavigationGuard } from './lib/navigation-admission.js';
 import { TabLock } from './lib/tab-lock.js';
 import { createUserConcurrency } from './lib/user-concurrency.js';
 import { normalizedAccessibleName } from './lib/aria-annotate.js';
@@ -3221,7 +3222,7 @@ app.post('/tabs', async (req, res) => {
  *   post:
  *     tags: [Navigation]
  *     summary: Navigate a tab to a URL or macro
- *     description: Navigate to a URL or expand a search macro. Auto-creates tab if not found.
+ *     description: Navigate an existing tab to a URL or expand a search macro. A queued navigation is discarded if the request ends or the tab is removed before dispatch.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -3290,6 +3291,12 @@ app.post('/tabs', async (req, res) => {
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
+ *       410:
+ *         description: The tab was destroyed while the navigation was queued.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               $ref: '#/components/schemas/Error'
  *       500:
  *         description: A navigation transport failure can close the session at the failure threshold. If recovery is create_new_tab, open a fresh tab before proceeding.
  *         content:
@@ -3311,7 +3318,15 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
     session.lastAccess = Date.now();
 
     const result = await withUserLimit(userId, () => withTimeout((async () => {
+      const checkAdmission = createNavigationGuard({
+        response: res,
+        timeoutMs: navigationRequestTimeoutMs(),
+        tabState: found.tabState,
+        currentTab: () => sessions.get(normalizeUserId(userId))?.tabGroups.get(found.listItemId)?.get(tabId),
+      });
+      checkAdmission();
       await ensureBrowser();
+      checkAdmission();
       const resolvedSessionKey = sessionKey || listItemId || found.listItemId || 'default';
       let tabState = found.tabState;
       tabState.toolCalls++; tabState.consecutiveTimeouts = 0; tabState.consecutiveFailures = 0;
@@ -3330,6 +3345,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
       if (urlErr) throw new Error(urlErr);
       
       return await withTabLock(tabId, async () => {
+        checkAdmission();
         const currentSessionKey = found?.listItemId || resolvedSessionKey;
         const isGoogleSearch = isGoogleSearchUrl(targetUrl);
         const isAmazonSearch = macro === '@amazon_search';
@@ -3662,6 +3678,7 @@ app.post('/tabs/:tabId/navigate', async (req, res) => {
     pluginEvents.emit('tab:navigated', { userId: req.body.userId, tabId, url: result.url, prevUrl: null });
     res.json(result);
   } catch (err) {
+    if (err.code === 'request_closed') return;
     log('error', 'navigate failed', { reqId: req.reqId, tabId, error: err.message });
     const is400 = err.message && (err.message.startsWith('Blocked URL scheme') || err.message === 'url or macro required');
     if (is400) {

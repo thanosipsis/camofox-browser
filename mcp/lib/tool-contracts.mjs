@@ -214,7 +214,7 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_navigate',
     description:
-      'Navigate a Camoufox tab to a URL or use a search macro (@google_search, @youtube_search, etc.). Preferred over Chrome for sites with bot detection.',
+      'Navigate an existing Camoufox tab to a URL or use a search macro (@google_search, @youtube_search, etc.). Queued navigation is discarded if the request ends or the tab is removed before dispatch.',
     inputSchema: {
       type: 'object',
       properties: {
