@@ -45,12 +45,13 @@ test('extra reads use the same aggregate bound and preserve an unkeyed barrier u
   expect(independent).not.toHaveBeenCalled();
   controller.abort(new Error('closed'));
   await expect(waiting).rejects.toThrow('closed');
-  expect(independent).toHaveBeenCalledTimes(1);
+  expect(independent).not.toHaveBeenCalled();
   const c = read(tab(), mutation);
   await expect(read(tab(), mutation)).rejects.toThrow('User concurrency limit reached');
   expect(mutation).not.toHaveBeenCalled();
   busy.resolve();
   await Promise.all([...active, b, c]);
+  expect(independent).toHaveBeenCalledTimes(1);
   expect(mutation).toHaveBeenCalledTimes(1);
 });
 
@@ -85,9 +86,13 @@ test('a tab-only backlog must not start a later read’s destructive lock deadli
   const input = [b.run(slow, 500), b.run(slow, 500)];
   const active = [read(a, slow), read(a, () => {})];
   const pending = read(b, () => 'B');
+  const later = jest.fn();
+  const c = read(tab(), later);
+  await jest.advanceTimersByTimeAsync(10);
+  expect(later).not.toHaveBeenCalled();
   expect(b.queue).toHaveLength(1);
-  await jest.advanceTimersByTimeAsync(400);
-  await Promise.all([...input, ...active]);
+  await jest.advanceTimersByTimeAsync(390);
+  await Promise.all([...input, ...active, c]);
   await expect(pending).resolves.toBe('B');
   expect(jest.getTimerCount()).toBe(0);
 });
