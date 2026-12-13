@@ -78,3 +78,16 @@ test('rejects duplicate queries before using the transport', async () => {
   await expect(resolveTargetPlan({ ...plan, request, targets: [TARGETS[0], TARGETS[0]] })).rejects.toThrow(/duplicate/i);
   expect(request).not.toHaveBeenCalled();
 });
+
+test('resolves path labels without collecting refs in the label or row value', async () => {
+  const targets = ['/', '/docs/api/', '/docs/ [e2] /end/', "/Kim's: /docs/"].map(name => ({ role: 'link', name }));
+  const text = [
+    '- link / [e1]:',
+    '  - /url: /',
+    '- link /docs/api/ [e2]: /more/ [e4]',
+    '- link /docs/ [e2] /end/ [e3]',
+    `- 'link /Kim''s: /docs/ [e4]'`,
+  ].join('\n');
+  const request = async () => snapshot(text, { refsCount: targets.length });
+  await expect(resolveTargetPlan({ ...plan, targets, request })).resolves.toEqual({ snapshotId: ID, targets });
+});

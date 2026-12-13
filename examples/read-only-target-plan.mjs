@@ -1,3 +1,4 @@
+import { snapshotRowKey } from '../lib/aria-annotate.js';
 import { INTERACTIVE_ROLES } from '../lib/interactive-roles.js';
 
 const MAX_TARGETS = 16;
@@ -5,7 +6,7 @@ const MAX_SNAPSHOT_CHARS = 32_000;
 const MAX_WAIT_MS = 5_000;
 const STATES = ['attached', 'detached', 'visible', 'hidden'];
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const ROW = /^([a-z][a-z0-9-]*)(?: ("(?:[^"\\]|\\.)*"|\/[^/]*\/))?((?: \[[^\]\r\n]+\])*)(?::(?: .*)?)?$/;
+const ROW = /^([a-z][a-z0-9-]*)(?: ("(?:[^"\\]|\\.)*"|\/(?:[^\r\n]*\/)?))?((?: \[[^\]\r\n]+\])*)(?::(?: .*)?)?$/;
 
 function webOrigin(value) {
   if (typeof value !== 'string') return null;
@@ -29,7 +30,7 @@ function resolveRows(snapshot, targets) {
   const refs = new Set();
   for (const line of snapshot.snapshot.split('\n')) {
     if (!line.trim()) continue;
-    const row = /^( *)- (.+)$/.exec(line);
+    const row = /^( *)- (.+)$/.exec(snapshotRowKey(line));
     if (!row) throw new Error('Unexpected snapshot row');
     const depth = row[1].length;
     const entry = /^'((?:[^']|'')+)'(?=:\s|:$|$)/.exec(row[2])?.[1]?.replaceAll("''", "'") ?? row[2];
