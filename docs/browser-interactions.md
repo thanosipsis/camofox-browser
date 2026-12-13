@@ -57,6 +57,14 @@ Bundled Camoufox `152.0.4-beta.30` can add a noticeable delay to the first nativ
 
 Clicks still use native pointer input and the same target checks. A more direct pointer path can skip intermediate hover events, changing which menus or tooltips appear. Check hover-dependent interactions before relying on the faster setting.
 
+## After a click
+
+By default, Camoufox animates pointer movement before a click. The server checks page readiness after the click, before refreshing element refs. Changing `CAMOFOX_HUMANIZE` leaves this check unchanged.
+
+For ordinary ref and selector clicks on `POST /tabs/:id/click` and clicks on `POST /act`, an [adaptive wait](../lib/click-readiness.js) replaces the old fixed 500 ms pause. It gives the page 80 ms to start updating and checks every 40 ms for usable content. It can wait up to 1.1 seconds in total while the page is loading, visibly busy or empty. A short remaining request budget can reduce or skip the wait. The tab endpoint handles coordinate clicks and Google search results separately.
+
+The page can still show old content during a background update. Before repeating an action such as saving a form, check for the expected result. If a confirmation appears only after a successful save, use `POST /tabs/:id/wait` with its selector and check `ready`. If the wait expires, inspect a fresh snapshot before deciding whether to retry.
+
 ## Resource and privacy limits
 
 Snapshot, actionable control and table row reads share the per-user limit. When several reads are waiting on the same tab lock, a new read on an idle tab can use available capacity. This optimization is disabled when the proxy can rotate sessions. The total request bound and queue deadlines stay the same. Wait for each action to finish before sending a dependent action.
