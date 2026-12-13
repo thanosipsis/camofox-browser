@@ -1456,6 +1456,11 @@
                     "type": "string",
                     "description": "Optional precondition. Requires an unambiguous target in the observed document and frame that still resolves to this accessible name. Returns semantic_target_mismatch with a fresh snapshot when the check fails."
                   },
+                  "expected_snapshot_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Require the latest snapshotId for a single click by ref. Verifies the current document and a unique live role and name. A same-document replacement can still look identical."
+                  },
                   "expected_form_method": {
                     "type": "string",
                     "enum": [
@@ -1537,7 +1542,7 @@
             }
           },
           "409": {
-            "description": "Click dispatch could not be confirmed. Inspect the current page or verify the result before deciding whether to click again.",
+            "description": "A stale_snapshot means no input was sent. Take a fresh snapshot. For click_outcome_unknown, inspect the page or verify the result before deciding whether to click again.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3357,7 +3362,7 @@
           "Content"
         ],
         "summary": "Structured data extraction via JSON Schema",
-        "description": "Extracts structured data from the current page using a JSON Schema whose properties\ncarry `x-ref` hints pointing at snapshot element refs (e.g. `e1`, `e2`).  \nCall `GET /tabs/{tabId}/snapshot` first to populate the ref table.\n",
+        "description": "Extracts structured data from the current page using a JSON Schema whose properties\ncarry `x-ref` hints pointing at snapshot element refs (e.g. `e1`, `e2`).  \nCall `GET /tabs/{tabId}/snapshot` first to populate the ref table.\nRefs from navigated or detached frames are excluded. Take a fresh snapshot after navigation.\n",
         "parameters": [
           {
             "name": "tabId",

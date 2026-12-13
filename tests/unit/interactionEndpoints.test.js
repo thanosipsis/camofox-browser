@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import path from 'path';
 import { fileURLToPath } from 'node:url';
 import { launchServer } from '../../lib/launcher.js';
@@ -21,7 +23,7 @@ let baseUrl = null;
 async function waitForServer(port, maxRetries = 30) {
   for (let i = 0; i < maxRetries; i++) {
     try {
-      const res = await fetch(`http://localhost:${port}/health`);
+      const res = await fetch(`http://127.0.0.1:${port}/health`);
       if (res.ok) return;
     } catch {
       // not up yet
@@ -49,14 +51,20 @@ const UNKNOWN_USER = 'unknown-user-' + crypto.randomUUID();
 
 beforeAll(async () => {
   const cfg = loadConfig();
-  const port = Math.floor(3100 + Math.random() * 900);
+  // Ask the OS for a free loopback port. A random service port may already
+  // belong to another process, including on a different interface.
+  const probe = createServer();
+  probe.listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const { port } = probe.address();
+  await new Promise(resolve => probe.close(resolve));
   serverProcess = launchServer({
     pluginDir: path.join(__dirname, '../..'),
     port,
-    env: { ...cfg.serverEnv, CAMOFOX_API_KEY: TEST_API_KEY, DEBUG_RESPONSES: 'false' },
+    env: { ...cfg.serverEnv, CAMOFOX_BIND_HOST: '127.0.0.1', CAMOFOX_API_KEY: TEST_API_KEY, DEBUG_RESPONSES: 'false' },
     log: { info: () => {}, error: () => {} },
   });
-  baseUrl = `http://localhost:${port}`;
+  baseUrl = `http://127.0.0.1:${port}`;
   await waitForServer(port);
 }, 120000);
 
@@ -153,5 +161,19 @@ describe('POST /tabs/:tabId/init-script', () => {
   test('returns 404 for an unknown tab once input is valid', async () => {
     const { status } = await post(`/tabs/${TAB}/init-script`, { userId: UNKNOWN_USER, script: 'window.__x = 1;' });
     expect(status).toBe(404);
+  });
+});
+
+describe('POST /tabs/:tabId/click snapshot preconditions', () => {
+  const snapshotId = crypto.randomUUID();
+
+  test.each([
+    { ref: 'e1', expected_snapshot_id: 'bad-id' },
+    { selector: 'button', expected_snapshot_id: snapshotId },
+    { ref: 'e1', coordinates: { x: 10, y: 20 }, expected_snapshot_id: snapshotId },
+  ])('rejects an invalid snapshot binding before tab lookup %j', async params => {
+    const { status, data } = await post(`/tabs/${TAB}/click`, { userId: UNKNOWN_USER, ...params });
+    expect(status).toBe(400);
+    expect(data.error).toMatch(/expected_snapshot_id/);
   });
 });
