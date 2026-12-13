@@ -40,6 +40,22 @@ test('an ordinary late page reads only the requested cells and preserves default
   expect(reads).toEqual(['501', 'Item 501', '502', 'Item 502']);
 });
 
+test('grouped headers stay in document order independently of body columns', async () => {
+  const page = fixture(`
+    <table id="sales">
+      <thead>
+        <tr><th rowspan="2">City</th><th colspan="2">Items</th></tr>
+        <tr><th>Q1</th><th>Q2</th></tr>
+      </thead>
+      <tbody><tr><td>Oslo</td><td>11</td><td>16</td></tr></tbody>
+    </table>`);
+  const { tables: [preview] } = await extractPageStructure(page);
+  const fields = ['City', 'Items', 'Q1', 'Q2'];
+  const rows = [['Oslo', '11', '16']];
+  expect(preview).toMatchObject({ headers: fields, columns: fields, rows });
+  expect(await extractTableRows(page, 'sales')).toMatchObject({ fields, rows });
+});
+
 test('arbitrary pages preserve row groups, zero spans, gaps and colspan placeholders', async () => {
   const page = fixture(`
     <table id="products">

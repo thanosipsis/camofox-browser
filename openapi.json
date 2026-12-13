@@ -1199,7 +1199,7 @@
           "Content"
         ],
         "summary": "Read paginated rows of an advertised table",
-        "description": "Reads a live table using structure.tables[].tableId from a full snapshot (for example table-1). Rowspan and colspan are expanded. Use pagination.nextOffset for the next page. Tables with sensitive controls or ambiguous IDs are unavailable.",
+        "description": "Reads a live table using structure.tables[].tableId from a full snapshot (for example table-1). Body spans are expanded. Header labels follow document order and may outnumber the columns. Use pagination.nextOffset for the next page. Tables with sensitive controls or ambiguous IDs are unavailable.",
         "parameters": [
           {
             "name": "tabId",
