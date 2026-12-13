@@ -7932,7 +7932,7 @@ app.get('/snapshot', async (req, res) => {
  *   post:
  *     tags: [Legacy]
  *     summary: Combined action (OpenClaw format)
- *     description: Routes to click/type/scroll/press/etc based on "kind" parameter. Clicks use a bounded wait for transient page content before refreshing refs. Type uses the keyboard limits documented for /tabs/{tabId}/type.
+ *     description: Routes to click/type/scroll/press/etc based on "kind" parameter. Guarded clicks and keyboard activation require /tabs/{tabId}/click. Other clicks wait briefly for transient content before refreshing refs. Type uses the keyboard limits documented for /tabs/{tabId}/type.
  *     deprecated: true
  *     requestBody:
  *       required: true
@@ -8018,6 +8018,13 @@ app.post('/act', async (req, res) => {
       return res.status(400).json({ error: 'kind is required' });
     }
     
+    // Never silently turn a guarded action into a plain pointer click.
+    if (kind === 'click' && (['expected_role', 'expected_accessible_name', 'expected_form_method',
+      'expected_form_id', 'expected_snapshot_id', 'expectedVisible'].some(key => Object.hasOwn(params, key))
+      || (params.activation !== undefined && params.activation !== 'pointer'))) {
+      return res.status(400).json({ error: 'Use /tabs/:tabId/click for click preconditions or keyboard activation.' });
+    }
+
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, targetId);
     if (!found) {

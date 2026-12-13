@@ -33,7 +33,8 @@ test.each(['/tabs/:tabId/click', '/act'])('%s cannot start input after timeout c
   const res = { status(code) { this.code = code; return this; }, json: jest.fn() };
   const action = handler({
     params: { tabId: 'tab' },
-    body: { kind: 'click', userId: 'user', targetId: 'tab', ref: 'e1', expected_snapshot_id: 'id' },
+    body: { kind: 'click', userId: 'user', targetId: 'tab', ref: 'e1',
+      ...(path === '/act' ? {} : { expected_snapshot_id: 'id' }) },
   }, res);
   await jest.advanceTimersByTimeAsync(100);
   expect(destroyTimedOutTab).toHaveBeenCalledTimes(1);

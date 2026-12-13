@@ -177,3 +177,19 @@ describe('POST /tabs/:tabId/click snapshot preconditions', () => {
     expect(data.error).toMatch(/expected_snapshot_id/);
   });
 });
+
+test.each([
+  { expected_snapshot_id: crypto.randomUUID() },
+  { expected_form_method: 'post' },
+  { expected_form_id: 'cart' },
+  { expected_accessible_name: 'Checkout' },
+  { expected_role: 'button' },
+  { activation: 'keyboard' },
+  { expectedVisible: '#receipt' },
+])('legacy clicks refuse unsupported preconditions %j', async guards => {
+  const { status, data } = await post('/act', {
+    userId: UNKNOWN_USER, targetId: TAB, kind: 'click', ref: 'e1', ...guards,
+  });
+  expect(status).toBe(400);
+  expect(data.error).toContain('/tabs/:tabId/click');
+});
