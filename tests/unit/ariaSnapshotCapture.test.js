@@ -110,3 +110,16 @@ test('an iframe name cannot insert a snapshot row ahead of its controls', async 
   expect(snapshot).toBe('- iframe ' + JSON.stringify(label) + ':\n  - button "Purchase" [e1]');
   expect(refs.get('e1').name).toBe('Purchase');
 });
+
+test('a frame with only a YAML-quoted control participates in annotated and raw captures', async () => {
+  const source = `- 'button "Order: Sam''s" [disabled]'`;
+  const { page, frames } = mockPage('', [
+    ['info', 'https://example.test/info', `- text: 'button "Order: Sam''s"'`],
+    ['shop', 'https://example.test/shop', source],
+  ]);
+  const { snapshot, refs } = await captureAriaSnapshot(page, options);
+  expect(snapshot).toBe(`- iframe "shop":\n  - 'button "Order: Sam''s" [e1] [disabled]'`);
+  expect(refs.get('e1')).toMatchObject({ frame: frames[1], name: "Order: Sam's", nth: 0 });
+  const raw = await captureAriaSnapshot(page, { ...options, collectRefs: false });
+  expect(raw.snapshot).toBe(`- iframe "shop":\n  ${source}`);
+});
