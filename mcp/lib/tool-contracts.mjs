@@ -336,14 +336,14 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_table_rows',
     description:
-      'Read one page of rows from a table on a Camoufox page. Table ids come from camofox_snapshot (table.id or positional table-N). Use offset/limit to page through large tables.',
+      'Read live rows using structure.tables[].tableId from a full camofox_snapshot. Pass pagination.nextOffset as offset for the next page.',
     inputSchema: {
       type: 'object',
       properties: {
         tabId: { type: 'string', description: 'Tab identifier' },
-        tableId: { type: 'string', description: 'Table id from a snapshot (e.g., table-0)' },
-        offset: { type: 'number', description: 'Row offset to start from (default 0)' },
-        limit: { type: 'number', description: 'Maximum rows to return' },
+        tableId: { type: 'string', description: 'Table ID from a snapshot (e.g., table-1)' },
+        offset: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0, description: 'Zero-based row offset.' },
+        limit: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER, default: 200, description: 'Row count. Values above 200 are capped at 200.' },
       },
       required: ['tabId', 'tableId'],
     },
@@ -745,8 +745,14 @@ export function buildRequest(name, args, ctx) {
     }
     case 'camofox_table_rows': {
       const params = new URLSearchParams({ userId });
-      if (args.offset != null && args.offset !== '') params.set('offset', String(args.offset));
-      if (args.limit != null && args.limit !== '') params.set('limit', String(args.limit));
+      if (args.offset !== undefined) {
+        if (!Number.isSafeInteger(args.offset) || args.offset < 0) throw new Error('offset must be a non-negative integer');
+        params.set('offset', String(args.offset));
+      }
+      if (args.limit !== undefined) {
+        if (!Number.isSafeInteger(args.limit) || args.limit < 1) throw new Error('limit must be a positive integer');
+        params.set('limit', String(args.limit));
+      }
       return {
         method: 'GET',
         path: `/tabs/${args.tabId}/tables/${encodeURIComponent(args.tableId)}/rows?${params}`,

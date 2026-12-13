@@ -47,7 +47,7 @@ import {
   initMetrics, getRegister, isMetricsEnabled, createMetric,
   startMemoryReporter, stopMemoryReporter,
 } from './lib/metrics.js';
-import { actionFromReq, classifyError } from './lib/request-utils.js';
+import { actionFromReq, classifyError, tableRowOptions } from './lib/request-utils.js';
 import { cleanupOrphanedTempFiles, cleanupStaleFirefoxProfiles, removeXvfbDisplayFiles } from './lib/tmp-cleanup.js';
 import { cancelInflight, cancelSessionCreations, coalesceInflight, withTimeout } from './lib/inflight.js';
 import { requestClosed, requestSignal, runWithRequestSignal } from './lib/request-signal.js';
@@ -4062,7 +4062,7 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
  *   get:
  *     tags: [Content]
  *     summary: Read paginated rows of an advertised table
- *     description: Returns a row-paginated, read-only view of a single table. tableId must be one advertised by the current snapshot's structure (table.id or the positional table-N fallback). Rowspan/colspan are expanded so each row aligns with the header fields. Tables containing credential/secret/token/api-key inputs are not returned.
+ *     description: Reads a live table using structure.tables[].tableId from a full snapshot (for example table-1). Rowspan and colspan are expanded. Use pagination.nextOffset for the next page. Tables with sensitive controls or ambiguous IDs are unavailable.
  *     parameters:
  *       - name: tabId
  *         in: path
@@ -4085,7 +4085,18 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
  *         schema:
  *           type: integer
  *           minimum: 0
- *         description: Row offset to start from (default 0).
+ *           maximum: 9007199254740991
+ *           default: 0
+ *         description: Zero-based row offset in decimal digits.
+ *       - name: limit
+ *         in: query
+ *         required: false
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 9007199254740991
+ *           default: 200
+ *         description: Positive decimal row count. Values above 200 are capped at 200.
  *     responses:
  *       200:
  *         description: A bounded page of rendered table rows.
@@ -4094,13 +4105,13 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
  *             schema:
  *               type: object
  *       400:
- *         description: Missing userId or invalid offset.
+ *         description: Missing userId or invalid offset or limit.
  *         content:
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Error'
  *       404:
- *         description: Tab or advertised table not found.
+ *         description: Tab not found or table unavailable.
  *         content:
  *           application/json:
  *             schema:
@@ -4110,10 +4121,8 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
   try {
     const userId = req.query.userId;
     if (!userId) return res.status(400).json({ error: 'userId required' });
-    const offset = Number.parseInt(req.query.offset, 10);
-    if (req.query.offset !== undefined && (!Number.isInteger(offset) || offset < 0)) {
-      return res.status(400).json({ error: 'offset must be a non-negative integer' });
-    }
+    const { offset, limit, error } = tableRowOptions(req.query);
+    if (error) return res.status(400).json({ error });
     const session = sessions.get(normalizeUserId(userId));
     const found = session && findTab(session, req.params.tabId);
     if (!found) return tabNotFoundResponse(res, req.params.tabId);
@@ -4122,7 +4131,8 @@ app.get('/tabs/:tabId/tables/:tableId/rows', async (req, res) => {
     const table = await withUserLimit(userId, () => withTabLock(req.params.tabId, () => extractTableRows(
       found.tabState.page,
       req.params.tableId,
-      offset || 0,
+      offset,
+      limit,
     ), HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
     if (!table) return res.status(404).json({ error: 'Rendered table not found or unavailable' });
     res.json({ url: found.tabState.page.url(), ...table });

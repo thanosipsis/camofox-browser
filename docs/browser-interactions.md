@@ -25,6 +25,14 @@ Playwright can wrap a YAML key such as `'button "Open: Draft" [e1]'` in single q
 
 Screenshot annotations are best effort. Match boxes by `refId`, since unavailable elements and lookups that exceed the remaining time can leave gaps. Coordinates are in CSS pixels relative to the main viewport. A screenshot and its annotations are separate observations of a live page. Recheck any target that moves or becomes ambiguous.
 
+## Read a table in pages
+
+Copy `structure.tables[].tableId` from the first page of a full snapshot. If the HTML ID is absent, `.`, `..` or malformed Unicode, the server assigns a positional ID such as `table-1`. Positions start at 1 in document order and include omitted tables. Call `camofox_table_rows` or GET `/tabs/:tabId/tables/:tableId/rows?userId=demo&offset=0&limit=25`. URL-encode the table ID as one path segment.
+
+The zero-based `offset` defaults to 0. The positive `limit` defaults to 200 and larger requests return at most 200 rows. Both arguments must be safe integers. In HTTP queries, provide each argument at most once using decimal digits only. Use `pagination.nextOffset` for the next page and stop when it is `null`. Every request reads the live page. Inserting or removing a table can change which table a positional ID identifies. If the page changes, refresh the snapshot and recheck the table before continuing.
+
+Structured previews and row queries omit tables with detected sensitive controls or conflicting table IDs. This filtering does not cover accessibility text or screenshots. An unavailable table or ambiguous ID returns HTTP 404.
+
 ## Dispatch once and verify
 
 The server drops actions still waiting for a user slot or tab lock when it detects an HTTP disconnect. A navigation also checks its deadline and tab identity before starting. Once an action starts, it may finish after the connection closes. Verify the outcome before deciding what to do next.

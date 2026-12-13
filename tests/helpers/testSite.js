@@ -180,6 +180,19 @@ function createTestApp() {
     `);
   });
   
+  app.get('/table-paging', (req, res) => {
+    const rows = Array.from({ length: 203 }, (_, i) => `<tr><td>Item ${i}</td></tr>`).join('');
+    res.send(`
+      <!DOCTYPE html>
+      <html><head><title>Table paging</title></head><body>
+        <table id="private"><tbody><tr><td><input type="password" /></td></tr></tbody></table>
+        <table><thead><tr><th>Item</th></tr></thead><tbody>${rows}</tbody></table>
+        <table id="duplicate"><tbody><tr><td>A</td></tr></tbody></table>
+        <table id="duplicate"><tbody><tr><td>B</td></tr></tbody></table>
+      </body></html>
+    `);
+  });
+
   // Page with refresh counter (to verify refresh actually works)
   let refreshCount = 0;
   app.get('/refresh-test', (req, res) => {
