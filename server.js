@@ -475,7 +475,7 @@ app.get('/sessions/:userId/storage_state', authMiddleware(), (req, res) => creat
  *   post:
  *     tags: [Sessions]
  *     summary: Import localStorage into a session
- *     description: Seed per-origin localStorage for a session by visiting each declared origin and writing the entries. Origins must be unique HTTP/HTTPS origins without credentials (max 20); each origin may carry up to 500 entries.
+ *     description: Seed localStorage using a temporary page for each origin. Provide up to 20 unique HTTP/HTTPS origins without credentials and up to 500 entries per origin.
  *     parameters:
  *       - name: userId
  *         in: path
@@ -554,8 +554,7 @@ app.post('/sessions/:userId/local-storage', authMiddleware(), express.json({ lim
 
     const session = await getSession(req.params.userId);
     for (const item of origins) {
-      const lease = acquirePageLease(session);
-      const page = setLeasedPage(lease, await session.context.newPage());
+      const { page, lease } = await createLeasedPage(session);
       try {
         await page.goto(item.origin, { waitUntil: 'domcontentloaded', timeout: 30_000 });
         if (new URL(page.url()).origin !== item.origin) {
@@ -569,8 +568,7 @@ app.post('/sessions/:userId/local-storage', authMiddleware(), express.json({ lim
         }, item.localStorage);
         if (!imported) throw new Error('Browser did not retain imported local storage');
       } finally {
-        await safePageClose(page);
-        releasePageLease(session, lease);
+        await closeLeasedPage(session, page, lease);
       }
     }
     const result = { ok: true, userId: String(req.params.userId), origins: origins.length, entries };
