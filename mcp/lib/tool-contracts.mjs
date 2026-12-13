@@ -322,7 +322,7 @@ export const TOOL_DEFS = [
   {
     name: 'camofox_actionables',
     description:
-      'List the clickable and fillable elements on a Camoufox page as candidate interaction targets, each with its ref. Discovery can be partial. Refresh the snapshot after page changes.',
+      'List the clickable and fillable elements on a Camoufox page as candidate interaction targets, each with its ref. Discovery can be partial. inputsTruncated is true when the deadline or 100-input cap leaves eligible input refs uninspected. Refresh the snapshot after page changes.',
     inputSchema: {
       type: 'object',
       properties: {

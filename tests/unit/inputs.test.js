@@ -70,7 +70,9 @@ test('groups exact duplicates while retaining hidden and missing ordinals, frame
     ['e9', field('Button', 0, { role: 'button' })],
   ]);
 
-  const inputs = await inputsForRefs(page, refs, Infinity);
+  const result = await inputsForRefs(page, refs, Infinity);
+  expect(result).not.toHaveProperty('inputsTruncated');
+  const { inputs } = result;
   expect(inputs).toMatchObject([
     { ref: 'e2', inputType: 'textarea', label: 'Notes' },
     { ref: 'e3', inputType: 'text', label: 'City' },
@@ -89,7 +91,7 @@ test('groups exact duplicates while retaining hidden and missing ordinals, frame
 test('keeps opaque identities across renames and input-driven focused replacements', async () => {
   const matches = { 'textbox:City': ['old'], 'textbox:Town': ['old'] };
   const { page, document } = inputPage('<input id="old"><input id="new"><input id="unrelated">', matches);
-  const id = async (name) => (await inputsForRefs(page, new Map([['e1', field(name)]]), Infinity))[0].targetId;
+  const id = async (name) => (await inputsForRefs(page, new Map([['e1', field(name)]]), Infinity)).inputs[0].targetId;
   const first = await id('City');
   expect(first).toMatch(/^[\w-]{43}$/);
   expect(await id('Town')).toBe(first);
@@ -120,7 +122,7 @@ test('bounds simultaneous lookups and starts no further batch once the shared bu
   const refs = new Map(Array.from({ length: 10 }, (_, i) => [`e${i}`, field(`Field ${i}`)]));
   const clock = jest.spyOn(performance, 'now').mockReturnValue(10);
   try {
-    expect(await inputsForRefs(page, refs, 10)).toEqual([]);
+    expect(await inputsForRefs(page, refs, 10)).toEqual({ inputs: [], inputsTruncated: true });
     expect(reads).toHaveLength(0);
     const pending = inputsForRefs(page, refs, 20);
     expect(reads).toHaveLength(4);
@@ -128,18 +130,31 @@ test('bounds simultaneous lookups and starts no further batch once the shared bu
     for (const [index, read] of [...reads.entries()].reverse()) {
       read.resolve([{ state: { visible: true }, identityToken: String(index) }]);
     }
-    expect((await pending).map(({ ref }) => ref)).toEqual(['e0', 'e1', 'e2', 'e3']);
+    const result = await pending;
+    expect(result.inputsTruncated).toBe(true);
+    expect(result.inputs.map(({ ref }) => ref)).toEqual(['e0', 'e1', 'e2', 'e3']);
     expect(reads).toHaveLength(4);
   } finally {
     clock.mockRestore();
   }
 });
 
+test('an expired budget with no eligible input refs does not signal truncation', async () => {
+  const { page } = inputPage('', {});
+  const refs = new Map([
+    ['e1', field('Frame', 0, { frame: {} })],
+    ['e2', field('Old', 0, { frameRevision: 1 })],
+    ['e3', field('Button', 0, { role: 'button' })],
+  ]);
+  expect(await inputsForRefs(page, refs, 0)).toEqual({ inputs: [] });
+  expect(page.getByRole).not.toHaveBeenCalled();
+});
+
 test('discards results if the main document changes during discovery', async () => {
   const { page } = inputPage('<input id="city">', { 'textbox:City': ['city'] });
   const pending = inputsForRefs(page, new Map([['e1', field('City')]]), Infinity);
   page.emit('framenavigated', page.mainFrame());
-  expect(await pending).toEqual([]);
+  expect(await pending).toEqual({ inputs: [] });
 });
 
 test('the final batch inspects only enough controls to reach the 100 visible input cap', async () => {
@@ -148,10 +163,14 @@ test('the final batch inspects only enough controls to reach the 100 visible inp
     evaluateAll: async () => [{ state: { visible: name !== 'Field 0' }, identityToken: name }],
   }));
   const refs = new Map(Array.from({ length: 110 }, (_, i) => [`e${i}`, field(`Field ${i}`)]));
-  const inputs = await inputsForRefs(page, refs, Infinity);
+  const { inputs, inputsTruncated } = await inputsForRefs(page, refs, Infinity);
+  expect(inputsTruncated).toBe(true);
   expect(inputs).toHaveLength(100);
   expect(inputs.at(-1).ref).toBe('e100');
   expect(page.getByRole).toHaveBeenCalledTimes(101);
+
+  const exact = new Map([...refs].slice(0, 101));
+  expect(await inputsForRefs(page, exact, Infinity)).toEqual({ inputs });
 });
 
 test('checks the native form owner for external and reassigned controls without reading their values', async () => {
@@ -168,7 +187,7 @@ test('checks the native form owner for external and reassigned controls without 
     'textbox:Query': ['query'], 'textbox:Memo': ['memo'], 'textbox:Unowned': ['unowned'],
   });
   const refs = new Map([['e1', field('Query')], ['e2', field('Memo')], ['e3', field('Unowned')]]);
-  const inputs = await inputsForRefs(page, refs, Infinity);
+  const { inputs } = await inputsForRefs(page, refs, Infinity);
   const account = {
     present: true, method: 'post', target: 'other',
     sensitiveSignals: { credentials: true, payment: false, oneTimeCode: true },
@@ -189,7 +208,7 @@ test.each([
     <form>
       <input id="query"><input name="entry" autocomplete="${autocomplete}">
     </form>`, { 'textbox:Query': ['query'] });
-  const [input] = await inputsForRefs(page, new Map([['e1', field('Query')]]), Infinity);
+  const { inputs: [input] } = await inputsForRefs(page, new Map([['e1', field('Query')]]), Infinity);
   expect(input.form.sensitiveSignals.payment).toBe(payment);
 });
 
@@ -201,7 +220,7 @@ test('recognizes raw form hints when the browser does not reflect autocomplete t
   for (const input of document.querySelectorAll('input')) {
     Object.defineProperty(input, 'autocomplete', { value: '' });
   }
-  const [fieldInfo] = await inputsForRefs(page, new Map([['e1', field('Search')]]), Infinity);
+  const { inputs: [fieldInfo] } = await inputsForRefs(page, new Map([['e1', field('Search')]]), Infinity);
   expect(fieldInfo.form.sensitiveSignals).toMatchObject({ payment: true, oneTimeCode: true });
 });
 
@@ -209,13 +228,13 @@ test('a newly focused duplicate cannot inherit a still-attached field’s identi
   const matches = { 'textbox:City': ['city'], 'textbox:State': ['state'] };
   const { page, document } = inputPage('<input id="city"><input id="state"><input id="other">', matches);
   const refs = new Map([['e1', field('City')], ['e2', field('State')]]);
-  const first = await inputsForRefs(page, refs, Infinity);
+  const { inputs: first } = await inputsForRefs(page, refs, Infinity);
   document.activeElement = document.getElementById('state');
   document.activeElement.dispatchEvent(new document.defaultView.Event('input'));
   document.activeElement = document.getElementById('other');
   matches['textbox:City'].push('other');
   refs.set('e3', field('City', 1));
-  const result = await inputsForRefs(page, refs, Infinity);
+  const { inputs: result } = await inputsForRefs(page, refs, Infinity);
   expect(new Set(result.map(input => input.targetId)).size).toBe(3);
   expect(result.slice(0, 2)).toEqual(first);
 });
@@ -227,6 +246,6 @@ test.each(['method', 'target', 'elements'])('a control named %s cannot hide an e
     </form>
     <input id="outside" form="account">`, { 'textbox:Outside': ['outside'] });
   document.getElementById('account')[name] = document.querySelector('[name]');
-  const [input] = await inputsForRefs(page, new Map([['e1', field('Outside')]]), Infinity);
+  const { inputs: [input] } = await inputsForRefs(page, new Map([['e1', field('Outside')]]), Infinity);
   expect(input?.form).toMatchObject({ method: 'post', target: 'other', sensitiveSignals: { credentials: true } });
 });

@@ -4014,6 +4014,10 @@ app.get('/tabs/:tabId/ax', async (req, res) => {
  *           application/json:
  *             schema:
  *               type: object
+ *               properties:
+ *                 inputsTruncated:
+ *                   type: boolean
+ *                   description: Present and true only when the shared deadline or 100-input cap leaves eligible input refs uninspected. Its absence does not guarantee completeness.
  *       400:
  *         description: Missing userId.
  *         content:
@@ -4046,7 +4050,7 @@ app.get('/tabs/:tabId/actionables', async (req, res) => {
       return {
         url: page.url(),
         actionables: await actionablesForRefs(page, refs, limit, deadline),
-        inputs: req.query.includeInputs === 'false' ? [] : await inputsForRefs(page, refs, deadline),
+        ...(req.query.includeInputs === 'false' ? { inputs: [] } : await inputsForRefs(page, refs, deadline)),
       };
     }, HANDLER_TIMEOUT_MS, () => destroyTimedOutTab(session, req.params.tabId, 'operation_timeout', userId)));
     res.json(result);
