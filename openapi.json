@@ -4354,7 +4354,7 @@
           "Legacy"
         ],
         "summary": "Combined action (OpenClaw format)",
-        "description": "Routes to click/type/scroll/press/etc based on \"kind\" parameter. Clicks use a bounded wait for transient page content before refreshing refs. Type uses the keyboard limits documented for /tabs/{tabId}/type.",
+        "description": "Routes to click/type/scroll/press/etc based on \"kind\" parameter. Guarded clicks and keyboard activation require /tabs/{tabId}/click. Other clicks wait briefly for transient content before refreshing refs. Type uses the keyboard limits documented for /tabs/{tabId}/type.",
         "deprecated": true,
         "requestBody": {
           "required": true,
