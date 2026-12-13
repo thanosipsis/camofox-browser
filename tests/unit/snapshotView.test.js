@@ -141,3 +141,53 @@ describe('snapshot views', () => {
     expect(() => snapshotOptions({ maxChars: '128', offset: '10str' })).toThrow(expect.objectContaining({ statusCode: 400 }));
   });
 });
+
+describe('snapshot identity across views', () => {
+  test.each(['full', 'compact'])('duplicate scopes in %s retain their original subtree or expire', (mode) => {
+    const link = { role: 'link', name: 'Open', nth: 0 };
+    const capture = makeCapture({
+      snapshot: '- link "Open" [e1]:\n  - /url: /a\n- link "Open" [e2]:\n  - /url: /b',
+      refs: new Map([['e1', link], ['e2', { ...link, nth: 1 }]]),
+    });
+    const view = createSnapshotView(capture, { mode });
+    const untouched = { ...capture, snapshot: capture.snapshot + '\n- status: Updated' };
+    const scoped = createSnapshotView(untouched, { scopeRef: 'e2' }, view);
+    expect(scoped.text).toBe('- link "Open" [e2]:\n  - /url: /b');
+
+    const swapped = { ...capture, snapshot: '- link "Open" [e1]:\n  - /url: /b\n- link "Open" [e2]:\n  - /url: /a' };
+    expect(() => createSnapshotView(swapped, { scopeRef: 'e1' }, view))
+      .toThrow(expect.objectContaining({ statusCode: 409, code: 'stale_snapshot' }));
+    expect(() => createSnapshotView(swapped, { mode: 'changed', snapshotId: scoped.id }, scoped))
+      .toThrow(expect.objectContaining({ statusCode: 409, code: 'stale_snapshot' }));
+  });
+
+  test('a unique scoped update keeps the projection and cap across changed pages', () => {
+    const capture = makeCapture();
+    const scoped = createSnapshotView(capture, { scopeRef: 'e1', maxChars: 7 }, createSnapshotView(capture, {}));
+    const update = { ...capture, snapshot: snapshot.replace('Route summary', 'Route details') };
+    const delta = createSnapshotView(update, { mode: 'changed', snapshotId: scoped.id }, scoped);
+    expect(delta.snapshotKind).toBe('delta');
+    expect(delta.text).toBe('-     - text: Route summary\n+     - text: Route details');
+    let text = '';
+    let result = snapshotViewResponse(delta, 0);
+    while (result.hasMore) {
+      expect(result.snapshot.length).toBe(7);
+      text += result.snapshot;
+      expect(result.nextOffset).toBe(text.length);
+      const cursor = { snapshotId: result.snapshotId, offset: result.nextOffset };
+      result = snapshotViewResponse(cachedSnapshotView(delta, cursor, current(update)), cursor.offset);
+    }
+    expect(text + result.snapshot).toBe(delta.text);
+    const next = { ...update, snapshot: update.snapshot.replace('Page footer', 'Other') };
+    expect(createSnapshotView(next, { mode: 'changed', snapshotId: delta.id }, delta))
+      .toMatchObject({ snapshotKind: 'unchanged', text: '', scopeRef: 'e1' });
+  });
+
+  test('changing ref placement expires the cursor and prevents a cross-format comparison', () => {
+    const capture = makeCapture();
+    const view = createSnapshotView(capture, {});
+    const legacy = { legacy: true, snapshotId: view.id };
+    expect(() => cachedSnapshotView(view, { ...legacy, offset: 1 }, current(capture))).toThrow(/stale/);
+    expect(() => createSnapshotView(capture, { ...legacy, mode: 'changed' }, view)).toThrow(/stale/);
+  });
+});
