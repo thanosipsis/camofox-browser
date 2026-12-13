@@ -11,6 +11,34 @@ describe('Clicking element refs', () => {
     testSiteUrl = env.testSiteUrl;
   });
 
+  test('guarded clicks deliver one trusted pointer sequence at each target', async () => {
+    const client = createClient(serverUrl);
+    try {
+      const { tabId } = await client.createTab(`${testSiteUrl}/pageA`);
+      await client.evaluate(tabId, `
+        document.body.innerHTML = '<button>Start</button><button style="position:fixed;right:20px;bottom:20px">End</button>';
+        window.events = [];
+        for (const type of ['pointerdown', 'pointerup', 'click']) {
+          document.addEventListener(type, event => {
+            window.events.push([event.target.textContent, type, event.isTrusted]);
+          });
+        }
+      `);
+
+      const expected = [];
+      for (const [ref, name] of [['e2', 'End'], ['e2', 'End'], ['e1', 'Start']]) {
+        const snapshot = await client.getSnapshot(tabId);
+        await client.click(tabId, {
+          ref, expected_role: 'button', expected_accessible_name: name, expected_snapshot_id: snapshot.snapshotId,
+        });
+        expected.push([name, 'pointerdown', true], [name, 'pointerup', true], [name, 'click', true]);
+        expect((await client.evaluate(tabId, 'window.events')).result).toEqual(expected);
+      }
+    } finally {
+      await client.cleanup();
+    }
+  });
+
   test('clicks the unnamed element represented by a ref', async () => {
     const client = createClient(serverUrl);
 
